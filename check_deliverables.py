@@ -1,6 +1,7 @@
 """Check the files declared for one task. Run this inside its task container."""
 
 import ast
+import hashlib
 import io
 import json
 import os
@@ -141,7 +142,7 @@ def check_archive(path, spec):
         return f"opened {len(members)} ZIP members and checked CRCs"
 
 
-def check_ifc(path, counts):
+def check_ifc(path, counts, schema=None):
     if not isinstance(counts, dict) or len(counts) > 128 or not all(
         isinstance(k, str) and k.startswith("Ifc") and len(k) <= 128
         and type(v) is int and v >= 0 for k, v in counts.items()
@@ -155,6 +156,8 @@ def check_ifc(path, counts):
         model = ifcopenshell.open(str(path))
         if next(iter(model), None) is None:
             raise Mismatch("IFC model contains no entities")
+        if schema and model.schema.upper() != schema.upper():
+            raise Mismatch(f"expected {schema}, reopened {model.schema}")
         observed = {k: len(model.by_type(k)) for k in counts}
     except (ifcopenshell.Error, RuntimeError) as exc:
         raise Mismatch(f"IFC parser or class query failed: {exc}") from exc
@@ -172,7 +175,7 @@ def generate(script, request, workdir, deadline):
     if (not isinstance(name, str) or not name or len(name) > 250 or
             name in {".", ".."} or "/" in name or "\\" in name or Path(name).is_absolute()):
         raise Unverified("generator output name must be a simple filename")
-    if set(request) - {"name", "sheets", "ifc_counts", "members", "workbooks"}:
+    if set(request) - {"name", "sheets", "ifc_counts", "ifc_schema", "members", "workbooks"}:
         raise Unverified("unsupported generated-output check")
     with tempfile.TemporaryDirectory(prefix="deliverable-check-") as scratch:
         output = Path(scratch) / name
@@ -225,7 +228,7 @@ def inspect_file(path, spec, workdir, deadline):
     if ext in {".xlsx", ".xlsm"}:
         allowed.add("sheets")
     if ext == ".ifc":
-        allowed.add("ifc_counts")
+        allowed.update(("ifc_counts", "ifc_schema"))
     if ext == ".py":
         allowed.add("generates")
     if set(spec) - allowed:
@@ -233,7 +236,7 @@ def inspect_file(path, spec, workdir, deadline):
     if ext in archives:
         return check_archive(path, spec)
     if ext == ".ifc":
-        return check_ifc(path, spec.get("ifc_counts", {}))
+        return check_ifc(path, spec.get("ifc_counts", {}), spec.get("ifc_schema"))
     if ext == ".py":
         if size > MAX_XML:
             raise Unverified("Python source exceeds inspection limit")
@@ -254,7 +257,43 @@ def inspect_file(path, spec, workdir, deadline):
     raise Unverified(f"found {size} bytes; format {ext!r} has no checker")
 
 
+def fingerprint(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def initial_files(contract, workdir):
+    """Record byte identities of existing output files before any model actions."""
+    workdir = Path(workdir).resolve()
+    requested = [workdir / spec["path"] for spec in contract.get("files", [])
+                 if isinstance(spec, dict) and isinstance(spec.get("path"), str)]
+    found = {}
+    remaining = MAX_BYTES * 2
+    for folder in ("output", "outputs", "deliverables", "submission"):
+        directory = workdir / folder
+        if directory.is_dir() and not directory.is_symlink():
+            for file in directory.rglob("*"):
+                requested.append(file)
+                if len(requested) >= 512:
+                    break
+    for file in requested:
+        try:
+            path = file.resolve()
+            if not path.is_relative_to(workdir) or not path.is_file():
+                continue
+            name = path.relative_to(workdir).as_posix()
+            size = path.stat().st_size
+            if name not in found and size <= min(remaining, MAX_BYTES):
+                found[name] = fingerprint(path)
+                remaining -= size
+        except (ValueError, OSError):
+            continue
+    return {"status": "snapshot", "checks": [], "hashes": found}
+
+
 def check_contract(contract, workdir):
+    if isinstance(contract, dict) and contract.get("operation") == "snapshot":
+        return initial_files(contract, workdir)
     checks = []
     files = contract.get("files") if isinstance(contract, dict) else None
     if not isinstance(files, list) or not 1 <= len(files) <= 32:
@@ -275,6 +314,9 @@ def check_contract(contract, workdir):
             path = (workdir / name).resolve()
             if not path.is_relative_to(workdir):
                 raise Unverified("declared file is outside the task working directory")
+            initial = contract.get("initial", {}).get(path.relative_to(workdir).as_posix())
+            if initial and path.is_file() and path.stat().st_size <= MAX_BYTES and fingerprint(path) == initial:
+                raise Mismatch("file is byte-for-byte unchanged from before the task; no new deliverable observed")
             detail = inspect_file(path, spec, workdir, deadline)
             status = "passed"
         except (Unverified, PermissionError, NotImplementedError) as exc:
