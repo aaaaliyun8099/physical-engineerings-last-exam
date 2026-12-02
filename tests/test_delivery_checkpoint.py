@@ -1,6 +1,7 @@
 """Offline regression for a starter file surviving a truncated, tool-less finish."""
 import asyncio
 import hashlib
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -45,8 +46,10 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
                 else:
                     payload = None
+                    env = os.environ.copy()
+                    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
                     proc = await asyncio.create_subprocess_exec(
-                        "bash", "-c", cmd, stdout=asyncio.subprocess.PIPE)
+                        "bash", "-c", cmd, env=env, stdout=asyncio.subprocess.PIPE)
                 stdout, _ = await asyncio.wait_for(proc.communicate(payload), timeout)
                 return {"exit_code": proc.returncode, "output": stdout.decode()}
             session.exec = execute
