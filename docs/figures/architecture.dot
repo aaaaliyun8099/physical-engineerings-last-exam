@@ -1,0 +1,18 @@
+digraph Review {
+  graph [rankdir=TB, bgcolor="#FCFCF9", pad=0.32, nodesep=0.38, ranksep=0.44,
+         fontname="Arial", splines=polyline, dpi=155];
+  node [shape=box, style="rounded,filled", color="#BBC5C8", fillcolor="white",
+        fontcolor="#192C36", fontname="Arial", fontsize=14, margin="0.22,0.14"];
+  edge [color="#667A82", arrowsize=0.7, penwidth=1.45, fontcolor="#41565E",
+        fontname="Arial", fontsize=11];
+  brief [label="Read the engineering brief"];
+  contract [label="Record required files and explicit checks", fillcolor="#EAF3F1", color="#569383"];
+  work [label="Produce the requested deliverables"];
+  check [label="Reopen the files in the task container", fillcolor="#EAF3F1", color="#569383"];
+  fix [label="Attempt one repair\nRecheck the same requirements", fillcolor="#FFF2DC", color="#BF8C3C"];
+  done [label="Send the final response and review status", fillcolor="#233B47", fontcolor="white", color="#233B47"];
+  brief -> contract -> work -> check;
+  check -> fix [label="Mismatch and time available"];
+  check -> done [label="Passed, unverified, or out of time"];
+  fix -> done;
+}
