@@ -393,6 +393,8 @@ async def solve(session: taskbridge.Session) -> str:
       audit_path = agent_dir / "estimate-audit.json"
       if study:
         env.update(PLE_STUDY_TOOLS=str(HERE), PLE_STUDY_CONTRACT=str(audit_path),
+                   PLE_PROFILE_CONTRACT=str(agent_dir / "route-profile-check.json"),
+                   PLE_RACEWAY_CONTRACT=str(agent_dir / "raceway-fit-check.json"),
                    PLE_FINANCIAL_CONTRACT=str(agent_dir / "cost-materialization.json"))
         try:
           hashes = await study_shell_kit.capture_sources(session, HERE)
@@ -488,5 +490,6 @@ async def solve(session: taskbridge.Session) -> str:
       if study:
         await study_review.review_study(session, audit_path, contract_path, explicit,
                                         lambda prompt: invoke(prompt, first=False),
-                                        financial_record=agent_dir / "cost-materialization.json")
+                                        financial_record=agent_dir / "cost-materialization.json",
+                                        source_record=agent_dir / "original-study-sources.json")
   return session.final_message or "(pi stopped without a final message)"

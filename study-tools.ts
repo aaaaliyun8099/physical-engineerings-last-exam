@@ -6,7 +6,7 @@ import {Type} from "typebox";
 
 const quote=(arg: string)=>"'"+arg.replaceAll("'","'\\''")+"'";
 async function callHelper(name: string, input: object, timeout: number, modules: string[] = []) {
-  if (process.env.PLE_STUDY_INPUT_HASHES && ["study_sources.py","evidence_register.py","structure_review.py","ep_equipment_rates.py","schedule_inputs.py"].includes(name)) {
+  if (process.env.PLE_STUDY_INPUT_HASHES && (["study_sources.py","evidence_register.py","structure_review.py","ep_equipment_rates.py","schedule_inputs.py","design_evidence.py"].includes(name) || (name==="study_review.py" && "mode" in input && input.mode==="apply"))) {
     const hashes=JSON.parse(await readFile(process.env.PLE_STUDY_INPUT_HASHES,"utf8"));
     input={...input,_initial_hashes:hashes};
   }
@@ -88,6 +88,31 @@ export default function setup(pi: ExtensionAPI) {
     async execute(_id,input){return callHelper("station_solver.py",input,120);},
   });
   pi.registerTool({
+    name:"review_underground_profile",label:"Check the submitted underground profile",
+    description:"Audit cover, outer-edge crossing clearances, 3D bends, soil protection and takeoff against the actual submitted segment geometry. Supply a current task-relative specification linked to original survey, CAD and criteria sources. Schema lists its fields.",
+    parameters:Type.Object({action:Type.Union([Type.Literal("schema"),Type.Literal("audit")]),
+      package:Type.Optional(Type.String()),spec_file:Type.Optional(Type.String())}),
+    async execute(_id,input){
+      const result=await callHelper("design_evidence.py",input,105,["profile_review","nominal_crossings"]);
+      if(input.action==="audit" && input.spec_file && process.env.PLE_PROFILE_CONTRACT) {
+        await writeFile(process.env.PLE_PROFILE_CONTRACT,JSON.stringify({spec_file:input.spec_file}));
+      }
+      return result;
+    },
+  });
+  pi.registerTool({
+    name:"verify_submitted_raceway",label:"Verify the installed cable and raceway selection",
+    description:"Compare actual purchase and pull records with sourced cable outside diameter, conduit inside diameter, conductor count and the issued jam/fill limits. Preserve a rules file so final review can check the actual latest ZIP. Schema explains the proof fields.",
+    parameters:Type.Object({action:Type.Union([Type.Literal("schema"),Type.Literal("audit")]),package:Type.Optional(Type.String()),spec_file:Type.Optional(Type.String())}),
+    async execute(_id,input){
+      const result=await callHelper("design_evidence.py",{...input,kind:"raceway"},105,["submitted_raceway"]);
+      if(input.action==="audit" && input.spec_file && process.env.PLE_RACEWAY_CONTRACT) {
+        await writeFile(process.env.PLE_RACEWAY_CONTRACT,JSON.stringify({spec_file:input.spec_file}));
+      }
+      return result;
+    },
+  });
+  pi.registerTool({
     name:"price_project_equipment",label:"Calculate jobsite equipment and crew costs",
     description:"Read the submitted regional EP average-rate tables (including rotated pages), current fuel invoice, rental quote and the project's labor units and crew rosters. Audit shows source pages, hourly rates and direct-cost differences. Use apply only for a project priced on that basis, then synchronize the actual workbook formulas and report. Review equipment allowances and quantity assumptions individually.",
     parameters:Type.Object({action:Type.Union([Type.Literal("schema"),Type.Literal("audit"),Type.Literal("apply")]),
@@ -105,7 +130,7 @@ export default function setup(pi: ExtensionAPI) {
     async execute(_id,input){return callHelper("schedule_inputs.py",input,110,["cost_formulas"]);},
   });
   const financial = async (q: Record<string,unknown>) =>
-    callHelper("study_review.py",q,150,["mv_study","formula_caches","cost_formulas"]);
+    callHelper("study_review.py",q,150,["mv_study","formula_caches","index_escalation","cost_formulas"]);
   pi.registerTool({
     name:"materialize_estimate_formulas",label:"Calculate cost formulas and synchronize report",
     description:"Inspect existing cost formulas, or apply source-backed rollups, graduated shared bond, labor rates and item totals in the actual workbook. Apply to the actual ZIP to synchronize its Markdown financial tables and keyed cost narrative atomically. Supply a task-relative rules_path from the current documents; schema mode shows the accepted plan. Optional report_path replaces only the selected Markdown report with your edited narrative. Kept source rules are reused after reassembly.",
