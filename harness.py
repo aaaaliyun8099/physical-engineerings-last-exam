@@ -391,7 +391,8 @@ async def solve(session: taskbridge.Session) -> str:
           "--print",
           "--mode",
           "json",
-          *(["--session", str(agent_dir / "task.jsonl")] if review else ["--no-session"]),
+          # Pi migrates JSONL files directly under its configuration directory at startup.
+          *(["--session", str(pathlib.Path(scratch) / "task.jsonl")] if review else ["--no-session"]),
           "-nc",
           "-ns",
           "-np",
