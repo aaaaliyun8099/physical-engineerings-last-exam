@@ -11,6 +11,24 @@ import harness
 
 
 class HarnessReviewTests(unittest.IsolatedAsyncioTestCase):
+  async def test_project_relative_and_absolute_deliveries_resolve_to_one_file(self):
+    from delivery_contract import brief_workdir, from_brief, merge_files
+
+    mount = "/filesystem"
+    project = "/filesystem/sample"
+    brief = ("You are working in `/filesystem/sample`. Write your deliverable to "
+             "`/filesystem/sample/output/bid.zip`. Write `output/bid.zip`.")
+    self.assertEqual(brief_workdir(brief, mount), project)
+    files = merge_files(from_brief(brief), [{"path": "output/bid.zip"}], project)
+    self.assertEqual(len(files), 1)
+    self.assertEqual(pathlib.PurePosixPath(project, files[0]["path"]),
+                     pathlib.PurePosixPath(project, "output/bid.zip"))
+    for sentence in ("Read documents in `/filesystem/sample`.",
+                     "You are working in `/outside`.",
+                     "You are working in `/filesystem/../outside`.",
+                     "You are working in `/filesystem/a`. You are working in `/filesystem/b`."):
+      self.assertEqual(brief_workdir(sentence,mount), mount)
+
   async def run_scenario(self, reports, *, enabled=True, declare=True, left=600, stops=None, instruction=None):
     session = harness.taskbridge.Session(None, {
         "instruction": instruction or "Return output/estimate.xlsx with a Costs sheet.",

@@ -46,7 +46,7 @@ from typing import Any
 import taskbridge
 import study_review
 import study_shell_kit
-from delivery_contract import from_brief, merge_files
+from delivery_contract import brief_workdir, from_brief, merge_files
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
@@ -355,6 +355,14 @@ async def solve(session: taskbridge.Session) -> str:
   Raises:
     RuntimeError: If Pi exits before the model produces any assistant reply.
   """
+  target = brief_workdir(session.instruction, session.workdir)
+  if target != session.workdir:
+    try:
+      found = await session.exec(f"cd {shlex.quote(target)} && pwd -P", 10)
+      if found.get("exit_code") == 0 and found.get("output", "").strip() == target:
+        session.workdir = target
+    except (taskbridge.TaskError, OSError, TimeoutError):
+      pass
   with tempfile.TemporaryDirectory(
       prefix="pi-",
       dir=os.environ.get("HOME") or None,

@@ -75,7 +75,7 @@ def archive(source_dir, initial_hashes=None):
 
 async def capture_sources(session,source_dir):
     script=(source_dir/'study_sources.py').read_text()
-    command="printf '%s' "+shlex.quote('{"mode":"initial_snapshot"}')+" | python3 -I -c "+shlex.quote(script)
+    command="cd "+shlex.quote(session.workdir)+" && printf '%s' "+shlex.quote('{"mode":"initial_snapshot"}')+" | python3 -I -c "+shlex.quote(script)
     res=await session.exec(command,90)
     if res.get('exit_code')!=0 or res.get('truncated') or res.get('timed_out'):
         raise ValueError('initial source inventory was incomplete')
