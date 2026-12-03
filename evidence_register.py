@@ -332,8 +332,9 @@ def dispatch(root,req,trusted_hashes=None):
         evidence_path=inside(root,req["evidence_file"]);spec=json.loads(count_bytes(evidence_path,2<<20))
         if not isinstance(spec,dict):raise ValueError("evidence_file must be a JSON object")
     else:evidence_path=None;spec={}
-    source_dir=inside(root,req.get("source_root","input"))
-    if spec and (source_dir==root or not source_dir.is_dir() or any(p.casefold() in SKIP for p in source_dir.relative_to(root).parts)):
+    default="input" if (root/"input").is_dir() or trusted_hashes is None else "."
+    source_dir=inside(root,req.get("source_root",default))
+    if spec and ((source_dir==root and trusted_hashes is None) or not source_dir.is_dir() or any(p.casefold() in SKIP for p in source_dir.relative_to(root).parts)):
         raise ValueError("source_root must identify a distinct existing project input folder")
     evidence=Evidence(root,source_dir,spec.get("citations",{}),trusted_hashes,{package,evidence_path})
     proposed={k:spec.get(k,[]) for k in HEADERS}

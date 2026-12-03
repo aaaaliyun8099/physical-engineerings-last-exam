@@ -572,8 +572,12 @@ def process(req,root=None):
             if after["cycle_count"] or after["unresolved_dependencies"]:
                 raise EstimateError("unverified formula dependency after compile: "+json.dumps(after))
             result.update(detail,after=after,changed_cells=sum(map(len,compiler.changes.values())))
-            if mode=="inspect" or not compiler.changes:return result
+            if mode=="inspect":return result
             edited=patch_opc(xlsx,wb,compiler.changes)
+            from formula_caches import refresh_formula_caches
+            edited,cache=refresh_formula_caches(edited)
+            result["formula_cache"]=cache
+            if edited==xlsx:return result
             verification=load_workbook(io.BytesIO(edited),data_only=False,keep_links=False)
             try:
                 for name,cells in compiler.changes.items():

@@ -11,6 +11,8 @@ import zipfile
 MODULES = (
     'study_sources', 'mv_study', 'cost_formulas',
     'electrical_sizing', 'corridor_cost', 'corridor_extract', 'drawing_route',
+    'station_solver',
+    'formula_caches',
 )
 CLI = r'''import argparse
 import io
@@ -19,7 +21,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
-COMMANDS={'sources':'study_sources','audit':'mv_study','size':'electrical_sizing','route':'corridor_cost','drawing-route':'drawing_route'}
+COMMANDS={'sources':'study_sources','audit':'mv_study','size':'electrical_sizing','route':'corridor_cost','drawing-route':'drawing_route','stations':'station_solver'}
 def main():
     p=argparse.ArgumentParser(description="Compute from your project data and write your own engineering package.")
     p.add_argument('operation',choices=[*COMMANDS,'batch'])

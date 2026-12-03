@@ -6,7 +6,7 @@ import {Type} from "typebox";
 
 const quote=(arg: string)=>"'"+arg.replaceAll("'","'\\''")+"'";
 async function callHelper(name: string, input: object, timeout: number, modules: string[] = []) {
-  if (process.env.PLE_STUDY_INPUT_HASHES && (name==="study_sources.py" || name==="evidence_register.py")) {
+  if (process.env.PLE_STUDY_INPUT_HASHES && ["study_sources.py","evidence_register.py","structure_review.py","ep_equipment_rates.py","schedule_inputs.py"].includes(name)) {
     const hashes=JSON.parse(await readFile(process.env.PLE_STUDY_INPUT_HASHES,"utf8"));
     input={...input,_initial_hashes:hashes};
   }
@@ -71,11 +71,41 @@ export default function setup(pi: ExtensionAPI) {
     name:"study_evidence_register",label:"Check and apply project evidence",
     description:"Audit or apply claim-to-document evidence in the study register and findings. Write the evidence JSON using real project-relative sources with locators and short exact quotations. Schema mode displays accepted fields. Apply writes a new ZIP; inspect it before making it your submission and then run financial materialization on the final path. Evidence alone does not establish engineering compliance.",
     parameters:Type.Object({action:Type.Union([Type.Literal("schema"),Type.Literal("audit"),Type.Literal("apply")]),
-      package:Type.Optional(Type.String()),workbook:Type.Optional(Type.String()),evidence_file:Type.Optional(Type.String()),output:Type.Optional(Type.String())}),
+      package:Type.Optional(Type.String()),workbook:Type.Optional(Type.String()),source_root:Type.Optional(Type.String()),evidence_file:Type.Optional(Type.String()),output:Type.Optional(Type.String())}),
     async execute(_id,input){return callHelper("evidence_register.py",input,100,["cost_formulas"]);},
   });
+  pi.registerTool({
+    name:"verify_route_structures",label:"Check route endpoints against the issued drawing",
+    description:"Reconcile proposed structure rows against actual equipment symbols, independent labels, route endpoints and pull references. Schema gives the source witness fields. Apply writes a separate ZIP after verifying a documented indoor endpoint. Preserve confirmed facilities, then reassemble or adopt the corrected workbook and update its generation logic.",
+    parameters:Type.Object({action:Type.Union([Type.Literal("schema"),Type.Literal("audit"),Type.Literal("apply")]),
+      package:Type.Optional(Type.String()),workbook:Type.Optional(Type.String()),evidence_file:Type.Optional(Type.String()),output:Type.Optional(Type.String())}),
+    async execute(_id,input){return callHelper("structure_review.py",input,90);},
+  });
+  pi.registerTool({
+    name:"site_pull_stations",label:"Locate usable pull stations and calculate cable pulls",
+    description:"Evaluate a route against the source-derived equipment clearances, accessible areas, pit footprint, spacing, bend radii and actual pull limits. Write a plan in the task directory and pass its path. A no-plan response identifies where to change the alignment. Keep the selected station coordinates, pull sections, takeoff and report consistent.",
+    parameters:Type.Object({action:Type.Union([Type.Literal("schema"),Type.Literal("solve")]),plan_path:Type.Optional(Type.String())}),
+    async execute(_id,input){return callHelper("station_solver.py",input,120);},
+  });
+  pi.registerTool({
+    name:"price_project_equipment",label:"Calculate jobsite equipment and crew costs",
+    description:"Read the submitted regional EP average-rate tables (including rotated pages), current fuel invoice, rental quote and the project's labor units and crew rosters. Audit shows source pages, hourly rates and direct-cost differences. Use apply only for a project priced on that basis, then synchronize the actual workbook formulas and report. Review equipment allowances and quantity assumptions individually.",
+    parameters:Type.Object({action:Type.Union([Type.Literal("schema"),Type.Literal("audit"),Type.Literal("apply")]),
+      package:Type.Optional(Type.String()),workbook:Type.Optional(Type.String()),output:Type.Optional(Type.String()),
+      sources:Type.Optional(Type.Object({regional_tariff:Type.Optional(Type.String()),fuel_invoice:Type.Optional(Type.String()),
+        rental_quote:Type.Optional(Type.String()),crew_database:Type.Optional(Type.String())}))}),
+    async execute(_id,input){return callHelper("ep_equipment_rates.py",input,120,["mv_study","formula_caches","cost_formulas"]);},
+  });
+  pi.registerTool({
+    name:"reconcile_schedule_inputs",label:"Verify numerical schedule inputs and their application",
+    description:"Join a current issued schedule to actual circuit IDs through the original project cross-reference. Export sourced values and units for engineering calculations. Record a source requirement when its use is demonstrated by the submitted workbook or an explicit verified report calculation.",
+    parameters:Type.Object({action:Type.Union([Type.Literal("schema"),Type.Literal("audit"),Type.Literal("export_inputs"),Type.Literal("apply_register")]),
+      spec_file:Type.Optional(Type.String()),package:Type.Optional(Type.String()),workbook:Type.Optional(Type.String()),
+      output:Type.Optional(Type.String()),report:Type.Optional(Type.String())}),
+    async execute(_id,input){return callHelper("schedule_inputs.py",input,110,["cost_formulas"]);},
+  });
   const financial = async (q: Record<string,unknown>) =>
-    callHelper("study_review.py",q,150,["mv_study","cost_formulas"]);
+    callHelper("study_review.py",q,150,["mv_study","formula_caches","cost_formulas"]);
   pi.registerTool({
     name:"materialize_estimate_formulas",label:"Calculate cost formulas and synchronize report",
     description:"Inspect existing cost formulas, or apply source-backed rollups, graduated shared bond, labor rates and item totals in the actual workbook. Apply to the actual ZIP to synchronize its Markdown financial tables and keyed cost narrative atomically. Supply a task-relative rules_path from the current documents; schema mode shows the accepted plan. Optional report_path replaces only the selected Markdown report with your edited narrative. Kept source rules are reused after reassembly.",

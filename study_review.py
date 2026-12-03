@@ -26,6 +26,10 @@ NOTE=(
     "Call audit_estimate with schema_only:true for the normalized engineering rules, then with your package path and a rules_path file derived from the sources. Use real conductor formation, ordered straight and bent sections, actual radii and vertical rises for pull checks. Inspect unverified checks as well as errors. "
     "Account for vertical risers/terminations, station locations, bends, cable sets and shared trench only as the source documents specify. Preserve actual spreadsheet formulas and make material findings traceable. "
     "Use study_evidence_register to reconcile the register and findings against the actual source files, locators and quotations. Apply verified changes before the final formula/report materialization. "
+    "Use reconcile_schedule_inputs to join the controlling device schedule to circuit identifiers via the original project crosswalk. Apply its verified numerical values with units in the sizing, then document what was actually used. "
+    "Reconcile each Structures row to a physical installation. Use verify_route_structures to distinguish drawn indoor switchgear or transformer interfaces from genuine outdoor riser poles. Verify service/access setbacks, including the direction of each inequality, from the governing project documents. "
+    "Use site_pull_stations on candidate alignments with the issued zones and actual pull limits. Re-route when an alignment has no feasible station, and recalculate ordered pulls after each structure or route change. "
+    "For estimates with original regional EP rates and a local fuel invoice, use price_project_equipment on the first complete package. Carry its verified tariff, fuel and crew evidence into all alternatives, price any separately documented plant use, and synchronize the final financial formulas and report. "
     "Before finishing, create work/cost-rules.json from the governing rollup basis, exact markup inputs, pricing evidence and the complete progressive surety schedule. "
     "Use materialize_estimate_formulas schema, then apply it to your actual ZIP so the shared bond and live formulas are calculated from Takeoff rows and recommendations. Use ordinary dollar-labeled financial tables with explicit Item/Type headers or a single <!-- PLE_ESTIMATE_TABLE --> marker in the Markdown report. "
     "Review any unbound financial prose using the returned corrected values; if needed edit only the report source and use apply with report_path to replace it in the package. "
@@ -91,7 +95,7 @@ async def finalize_financials(session,record,q):
     timeout=min(150,int(left)-5) if left is not None else 150
     scripts=Path(__file__).parent
     loader="import base64,sys,types,zlib\n"
-    for name in ("mv_study","cost_formulas"):
+    for name in ("mv_study","formula_caches","cost_formulas"):
         encoded=base64.b64encode(zlib.compress((scripts/(name+".py")).read_bytes())).decode()
         loader+=(f"m=types.ModuleType({name!r});m.__file__={name!r}+'.py';sys.modules[m.__name__]=m;"
                  f"exec(compile(zlib.decompress(base64.b64decode({encoded!r})),m.__file__,'exec'),m.__dict__)\n")
@@ -125,10 +129,15 @@ async def review_study(session,record,contract,explicit,repair,financial_record=
         if isinstance(unchecked,dict):unchecked=list(unchecked.items())
         missing_rules=not q or not q.get('rules_path')
         detail={'status':report.get('status'),'issues':problems[:20],'unverified':unchecked[:12],'source_rules_supplied':not missing_rules}
+        evidence={}
+        if financial_record is not None and q and q.get('path','').lower().endswith('.zip') and 'register' in getattr(session,'instruction','').casefold():
+            evidence=await review_register(session,q)
+            if evidence.get('issue_counts'):
+                detail={'register':evidence,**detail}
         if financial_record is not None:
             detail["financial"]={k:fin[k] for k in ("detail","after","report","financial_summary","recommended","financial_tables") if k in fin}
         await session.log(f"cost study audit {attempt+1}: {report['status']}; {report.get('checks',0)} checks; {len(problems)} reported discrepancies")
-        if report['status']=='passed' and not missing_rules and financial_ok:
+        if report['status']=='passed' and not missing_rules and financial_ok and not evidence.get('issue_counts'):
             session.final_message+=f"\nCompleted {report.get('checks',0)} independent workbook checks using the supplied source rules."
             return
         fingerprint=hashlib.sha256(json.dumps(detail,sort_keys=True,default=str).encode()).hexdigest()
@@ -141,6 +150,8 @@ async def review_study(session,record,contract,explicit,repair,financial_record=
             +json.dumps(detail,ensure_ascii=False)[:9000]+
             "\nTrace every material discrepancy back to the applicable source and physical route. "
             "Use project_sources for the exact edition, drawing layer, sheet, and row. Supply the source-derived takeoff, electrical and markup rules to audit_estimate; "
+            "When register scope is flagged, identify the applicable design item IDs from the governing documents and your actual routes. Give the operative value and units in each row. "
+            "Use study_evidence_register to audit those proposals against original sources and update the actual workbook and its generation script. "
             "fix the calculation generator, recalculate the affected alternatives, compare viable recommendations, update the report, and replace the actual ZIP. "
             "Use the source-backed materialize_estimate_formulas tool to fix cycles, aggregate takeoffs and synchronize the report in the actual ZIP. "
             "When only the report is stale, use the recalculated financial tables above and replace its text via report_path; preserve the verified workbook and avoid repeating document searches. "
@@ -148,6 +159,29 @@ async def review_study(session,record,contract,explicit,repair,financial_record=
         )
         await repair(prompt)
     session.final_message+=f"\nIndependent estimate audit: {detail['status']}; {len(problems)} reported discrepancies; source rules supplied={not missing_rules}; financial checks ready={financial_ok}."
+
+
+async def review_register(session,q):
+    import base64,zlib
+    scripts=Path(__file__).parent
+    encoded=base64.b64encode(zlib.compress((scripts/'cost_formulas.py').read_bytes())).decode()
+    code=("import base64,types,sys,zlib\nm=types.ModuleType('cost_formulas');m.__file__='cost_formulas.py';sys.modules[m.__name__]=m;"
+          f"exec(compile(zlib.decompress(base64.b64decode('{encoded}')),m.__file__,'exec'),m.__dict__)\n"
+          +(scripts/'evidence_register.py').read_text())
+    req={'action':'audit','package':q['path']}
+    if q.get('workbook'):req['workbook']=q['workbook']
+    limit=session.time_left()
+    if limit is not None and limit<10:return {}
+    timeout=min(50,int(limit)-3) if limit is not None else 50
+    command=f"cd {shlex.quote(session.workdir)} && printf '%s' {shlex.quote(json.dumps(req))} | python3 -I -c {shlex.quote(code)}"
+    try:
+        res=await asyncio.wait_for(session.exec(command,timeout),timeout+2)
+        if res.get('exit_code')!=0 or res.get('truncated') or res.get('timed_out'):return {}
+        tables=json.loads(res['output']).get('tables',{})
+        register=tables.get('register',{})
+        return {k:register[k] for k in ('rows','issue_counts','examples') if k in register}
+    except (OSError,ValueError,KeyError,asyncio.TimeoutError):
+        return {}
 
 # The following functions also run inside the task interpreter via the official
 # exec protocol. They never call an API and only evaluate workbook data.
@@ -265,10 +299,14 @@ def sync_markdown(body, rows, total, marks):
         tok=r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
         def replace(prefix,val,field,dollar=True):
             nonlocal line
-            pattern=r"(?i)("+prefix+r"\s*(?::|=|of|is|at|was)?\s*"+(r"\$\s*" if dollar else "")+r")("+tok+r")"
+            pattern=r"(?i)("+prefix+r"\s*(?::|=|of|is|at|was)?\s*(?:\*\*)?"+(r"\$\s*" if dollar else "")+r")("+tok+r")"
             displayed = format(val,",.2f") if dollar or field=="length_ft" else format(val,".6f").rstrip("0").rstrip(".")
             line=re.sub(pattern,lambda m:m[1]+displayed,line)
         replace(r"\b(?:recommended work totals|recommended project total|grand total)",total["total_project_cost_usd"],"total_project_cost_usd")
+        replace(r"\btotal (?:installed|project) cost of (?:all |the )?(?:[\w-]+ )?recommended (?:designs|items|circuits|alternatives)",
+                total["total_project_cost_usd"],"total_project_cost_usd")
+        if "bond" in line.casefold() and "bond_rate_pct" in marks:
+            replace(r"\b(?:resulting |effective bond |effective surety |resulting effective )rate",marks["bond_rate_pct"],"bond_rate_pct",False)
         replace(r"\b(?:total project cost|TPC)",current["total_project_cost_usd"],"total_project_cost_usd")
         replace(r"\bweighted average",total["cost_per_lf_usd"],"cost_per_lf_usd")
         if "recommended work totals" in line.casefold():

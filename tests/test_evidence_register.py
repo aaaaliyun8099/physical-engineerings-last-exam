@@ -76,3 +76,19 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(r["tables"]["register"]["issue_counts"]["generic or missing value"],1)
         self.assertEqual(r["tables"]["register"]["issue_counts"]["scope needs explicit individual item IDs and source verification"],1)
         self.assertEqual(r["verified_proposals"],0);self.assertFalse((self.root/"verified.zip").exists())
+
+    def test_independent_project_folders_accept_only_fingerprinted_originals(self):
+        original=self.root/"input"
+        folder=self.root/"original documents"
+        original.rename(folder)
+        for ref in self.refs.values():
+            ref["file"]="original documents/"+Path(ref["file"]).name
+        evidence=self.root/"records.json"
+        evidence.write_text(json.dumps(self.spec))
+        hashes={p.relative_to(self.root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in folder.iterdir()}
+        req={"action":"audit","package":"original.zip","evidence_file":"records.json"}
+        report=dispatch(self.root,req,trusted_hashes=hashes)
+        self.assertEqual(report["verified_proposals"],len(self.spec["register"])+len(self.spec["findings"]))
+        (folder/"Basis Rev B.txt").write_text("changed after opening the task")
+        self.assertEqual(dispatch(self.root,req,trusted_hashes=hashes)["status"],"unverified")
