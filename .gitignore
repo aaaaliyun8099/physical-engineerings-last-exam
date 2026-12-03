@@ -1,0 +1,10 @@
+# Local files: the kit builds what git tracks plus the untracked files git does not ignore, so keep these out.
+# The evaluator supplies credentials. Keep local model and dataset keys private.
+.env
+.env.*
+local.env
+.venv/
+__pycache__/
+*.pyc
+runs/
+node_modules/
