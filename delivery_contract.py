@@ -3,6 +3,19 @@ import posixpath
 import re
 
 
+def brief_workdir(instruction, provided):
+    """Find one explicit, absolute project working directory inside the task mount."""
+    matches = re.findall(
+        r"(?:\byou are working in|\b(?:project )?working directory (?:is|will be))\s+`(/[^`\r\n]+)`",
+        instruction, re.I)
+    paths = {posixpath.normpath(p) for p in matches if ".." not in p.split("/")}
+    if len(paths) == 1:
+        target = paths.pop()
+        if posixpath.isabs(provided) and posixpath.commonpath([provided, target]) == posixpath.normpath(provided):
+            return target
+    return provided
+
+
 # Recognize a literal filename immediately following an output directive. Do not
 # promote arbitrary backticked examples, source files, or optional attachments.
 PATH = re.compile(
