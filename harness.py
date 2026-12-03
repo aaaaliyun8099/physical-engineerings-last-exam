@@ -44,6 +44,7 @@ import tempfile
 from typing import Any
 
 import taskbridge
+import study_review
 from delivery_contract import from_brief, merge_files
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -378,6 +379,11 @@ async def solve(session: taskbridge.Session) -> str:
           configure, agent_dir, relay, session, env
       )
       review = os.environ.get("PLE_VERIFY_DELIVERABLES", "1") == "1"
+      study = review and study_review.applies(session.instruction)
+      audit_path = agent_dir / "estimate-audit.json"
+      if study:
+        env.update(PLE_STUDY_TOOLS=str(HERE), PLE_STUDY_CONTRACT=str(audit_path),
+                   PLE_FINANCIAL_CONTRACT=str(agent_dir / "cost-materialization.json"))
       contract_path = agent_dir / "deliverables.json"
       explicit = from_brief(session.instruction) if review else []
       initial = {}
@@ -411,6 +417,9 @@ async def solve(session: taskbridge.Session) -> str:
         note = NOTE.format(workdir=session.workdir)
         if review:
           args.extend(["-e", str(HERE / "delivery-progress.ts")])
+          if study:
+            args.extend(["-e", str(HERE / "study-tools.ts")])
+            note += study_review.NOTE
           if first or not contract_path.exists():
             args.extend(["-e", str(HERE / "review-tools.ts")])
             note += REVIEW_NOTE
@@ -423,7 +432,7 @@ async def solve(session: taskbridge.Session) -> str:
         run = Run(session, model, defer_handoff=review)
         done = await taskbridge.run_process(
             args, session, env=env, cwd=str(work), on_line=run.on_line,
-            stdin=prompt.encode(), stop_before_sec=STOP_BEFORE_SEC,
+            stdin=prompt.encode(), stop_before_sec=(min(900, max(STOP_BEFORE_SEC, int((session.time_left() or 0) / 5))) if study and first else STOP_BEFORE_SEC),
             log_prefix="pi: ",
         )
         if not run.replies and first:
@@ -450,4 +459,8 @@ async def solve(session: taskbridge.Session) -> str:
         await review_outputs(
             session, contract_path, explicit, initial, first_stop, lambda prompt: invoke(prompt, first=False)
         )
+      if study:
+        await study_review.review_study(session, audit_path, contract_path, explicit,
+                                        lambda prompt: invoke(prompt, first=False),
+                                        financial_record=agent_dir / "cost-materialization.json")
   return session.final_message or "(pi stopped without a final message)"

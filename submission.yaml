@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: ple-deliverable-review
-model_api: google-cloud/claude-opus-5-5
+name: ple-electrical-fix
+model_api: openai-compatible/deepseek-flash
+model_base_url: https://model.example.org/v1
 install: >-
   npm ci --prefix {src} --no-fund --no-audit
   && uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+  && /opt/harness/venv/bin/python {src}/package_runtime.py {src}
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   PLE_VERIFY_DELIVERABLES: "1"
