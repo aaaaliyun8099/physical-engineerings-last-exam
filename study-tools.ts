@@ -6,6 +6,10 @@ import {Type} from "typebox";
 
 const quote=(arg: string)=>"'"+arg.replaceAll("'","'\\''")+"'";
 async function callHelper(name: string, input: object, timeout: number, modules: string[] = []) {
+  if (process.env.PLE_STUDY_INPUT_HASHES && (name==="study_sources.py" || name==="evidence_register.py")) {
+    const hashes=JSON.parse(await readFile(process.env.PLE_STUDY_INPUT_HASHES,"utf8"));
+    input={...input,_initial_hashes:hashes};
+  }
   let code="";
   for(const module of modules){
     const text=await readFile(join(process.env.PLE_STUDY_TOOLS!,module+".py"),"utf-8");

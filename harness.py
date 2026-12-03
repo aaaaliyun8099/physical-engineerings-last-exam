@@ -45,6 +45,7 @@ from typing import Any
 
 import taskbridge
 import study_review
+import study_shell_kit
 from delivery_contract import from_brief, merge_files
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -380,10 +381,19 @@ async def solve(session: taskbridge.Session) -> str:
       )
       review = os.environ.get("PLE_VERIFY_DELIVERABLES", "1") == "1"
       study = review and study_review.applies(session.instruction)
+      toolbox = None
       audit_path = agent_dir / "estimate-audit.json"
       if study:
         env.update(PLE_STUDY_TOOLS=str(HERE), PLE_STUDY_CONTRACT=str(audit_path),
                    PLE_FINANCIAL_CONTRACT=str(agent_dir / "cost-materialization.json"))
+        try:
+          hashes = await study_shell_kit.capture_sources(session, HERE)
+          manifest = agent_dir / "original-study-sources.json"
+          manifest.write_text(json.dumps(hashes), encoding="utf-8")
+          env["PLE_STUDY_INPUT_HASHES"] = str(manifest)
+          toolbox = await study_shell_kit.install(session, HERE, hashes)
+        except (taskbridge.TaskError, TimeoutError, OSError, ValueError):
+          await session.log("study calculations remain available through Pi tools")
       contract_path = agent_dir / "deliverables.json"
       explicit = from_brief(session.instruction) if review else []
       initial = {}
@@ -397,7 +407,8 @@ async def solve(session: taskbridge.Session) -> str:
           "--print",
           "--mode",
           "json",
-          *(["--session", str(agent_dir / "task.jsonl")] if review else ["--no-session"]),
+          # Pi migrates JSONL files directly under its configuration directory at startup.
+          *(["--session", str(pathlib.Path(scratch) / "task.jsonl")] if review else ["--no-session"]),
           "-nc",
           "-ns",
           "-np",
@@ -420,6 +431,13 @@ async def solve(session: taskbridge.Session) -> str:
           if study:
             args.extend(["-e", str(HERE / "study-tools.ts")])
             note += study_review.NOTE
+            if toolbox:
+              note += (
+                  f" For repeated shell calculations use `python3 {toolbox} batch --input checks.json --out verified.json`."
+                  ' Provide a JSON list of {"operation":"sources|size|route|drawing-route|audit","request":{...}}.'
+                  " Each request uses the corresponding engineering tool's project data. You can also import"
+                  f" the modules from your calculations with PYTHONPATH={toolbox}."
+              )
           if first or not contract_path.exists():
             args.extend(["-e", str(HERE / "review-tools.ts")])
             note += REVIEW_NOTE

@@ -419,6 +419,8 @@ def dispatch(root,req,trusted_hashes=None):
 
 
 if __name__=="__main__":
-    try:answer=dispatch(Path.cwd(),json.load(sys.stdin))
+    try:
+        request=json.load(sys.stdin)
+        answer=dispatch(Path.cwd(),request,trusted_hashes=request.pop('_initial_hashes',None))
     except Exception as error:answer={"status":"unverified","detail":str(error)[:350]}
     print(json.dumps(answer,ensure_ascii=False,allow_nan=False))

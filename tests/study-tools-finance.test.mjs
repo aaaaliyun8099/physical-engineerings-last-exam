@@ -1,7 +1,8 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
-import {mkdtemp, readFile, rm} from "node:fs/promises";
+import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import {fileURLToPath} from "node:url";
 import path from "node:path";
 import os from "node:os";
 import setup from "../study-tools.ts";
@@ -23,11 +24,14 @@ test("formula inputs travel as data; reassembly reapplies qualifying registered 
   });
   await new Promise(ok=>server.listen(0,"127.0.0.1",ok));
   try{
-    Object.assign(process.env,{PLE_STUDY_TOOLS:"/helpers",PLE_FINANCIAL_CONTRACT:path.join(d,"financial.json"),
+    const sources=path.join(d,"originals.json");
+    await writeFile(sources,JSON.stringify({"drawings.pdf":"0".repeat(64)}));
+    Object.assign(process.env,{PLE_STUDY_TOOLS:fileURLToPath(new URL("../",import.meta.url)),PLE_STUDY_INPUT_HASHES:sources,PLE_FINANCIAL_CONTRACT:path.join(d,"financial.json"),
       PLE_STUDY_CONTRACT:path.join(d,"audit.json"),TASK_WORKDIR:"/task",TASK_RELAY_URL:"http://127.0.0.1:"+server.address().port});
     const tools={};setup({registerTool(t){tools[t.name]=t;}});
     await tools.project_sources.execute("search",{mode:"batch",requests:[{mode:"search",query:"drawings"},{mode:"sheet",source:"rates",sheet:"labor"}]});
     assert.equal(received.at(-1).parsed.requests.length,2);
+    assert.equal(received.at(-1).parsed._initial_hashes["drawings.pdf"],"0".repeat(64));
     assert.ok(tools.project_sources.parameters.properties.requests);
     await tools.materialize_estimate_formulas.execute("recalc",{mode:"apply",path:"output/study.zip",rules_path:"work/rules.json",report_path:"work/revised.md"});
     assert.match(received.at(-1).command,/zlib.decompress/);

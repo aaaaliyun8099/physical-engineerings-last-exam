@@ -28,6 +28,7 @@ import {readFile} from 'node:fs/promises';
 import http from 'node:http';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {ShellReferences} from './shell-references.mjs';
 
 const RELAY = process.env.TASK_RELAY_URL ?? "";
 const WORKDIR = process.env.TASK_WORKDIR ?? "/";
@@ -141,10 +142,13 @@ export function isLocalTemp(p: string, tmp: string): boolean {
  */
 // tslint:disable-next-line:no-default-export
 export default function registerTaskTools(pi: ExtensionAPI) {
+	const references = process.env.PLE_STUDY_TOOLS && process.env.PI_CODING_AGENT_DIR
+		? new ShellReferences(process.env.PI_CODING_AGENT_DIR) : undefined;
 	// pi saves a long command's output to a local temp file and points the model at it; reads of that file stay local.
 	const isLocal = (p: string) => isLocalTemp(p, tmpdir());
 
 	const readOp = async (p: string) => {
+		if (references?.has(p)) return references.read(p);
 		if (isLocal(p)) return readFile(p);
 		const r = await relay("read_file", { path: p });
 		if (r.truncated) throw new Error(`${p} is ${r.size} bytes, over the 10 MB a read returns; use bash on it`);
@@ -183,7 +187,9 @@ export default function registerTaskTools(pi: ExtensionAPI) {
 					);
 					const r = await Promise.race([run, abort]);
 					const output = execOutput(r.output ?? "", Boolean(r.truncated));
-					if (output) onData(Buffer.from(output));
+					const shown = references && r.exit_code === 0 && !r.truncated && !r.timed_out
+						? await references.summarize(output) : output;
+					if (shown) onData(Buffer.from(shown));
 					if (r.timed_out) throw new Error(`timeout:${limit}`);
 					return { exitCode: r.exit_code };
 				},

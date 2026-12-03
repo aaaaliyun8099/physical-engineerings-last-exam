@@ -27,6 +27,28 @@ def inventory(root):
                 docs.append(p)
     return sorted(docs)
 
+def file_hash(p):
+    h=hashlib.sha256()
+    with p.open('rb') as stream:
+        for chunk in iter(lambda:stream.read(1024*1024),b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+def snapshot(root):
+    return {p.relative_to(root).as_posix():file_hash(p) for p in inventory(root)}
+
+def initial_documents(root, hashes):
+    if not isinstance(hashes, dict):
+        raise ValueError("invalid initial document inventory")
+    found = []
+    for name, digest in hashes.items():
+        p = root / name
+        if (not Path(name).is_absolute() and p.resolve()==p and p.is_relative_to(root)
+                and p.is_file() and p.suffix.lower() in ALLOWED and p.stat().st_size <= MAXFILE
+                and file_hash(p)==digest):
+            found.append(p)
+    return sorted(found)
+
 def local(root,name):
     p=(root/name).resolve()
     if not p.is_relative_to(root) or p.suffix.lower() not in ALLOWED or not p.is_file() or p.stat().st_size>MAXFILE:
@@ -136,12 +158,12 @@ def search_results(root, docs, request, connection):
             for p,loc,txt,_,_ in heapq.nsmallest(limit,matches,key=key)]
 
 
-def batch(root, requests):
+def batch(root, requests, docs=None):
     if not isinstance(requests, list) or not 1 <= len(requests) <= 8:
         raise ValueError("batch expects one to eight independent queries")
     if any(not isinstance(q, dict) or q.get('mode') not in ('search', 'sheet', 'drawing') for q in requests):
         raise ValueError("batch query modes are search, sheet and drawing")
-    docs = inventory(root)
+    docs = inventory(root) if docs is None else docs
     filters = [str(q.get('source','')).casefold() for q in requests if q['mode']=='search']
     indexed = [p for p in docs if any(filt in p.relative_to(root).as_posix().casefold() for filt in filters)]
     connection, notices = index(root, indexed) if filters else (None, [])
@@ -185,10 +207,19 @@ def batch(root, requests):
     return {"results": previews, "complete_answers_path": str(saved), "unreadable": notices[:8]}
 
 
-def dispatch(root,s,docs=None):
+def dispatch(root,s,docs=None,trusted_hashes=None):
     mode=s.get('mode','list')
+    if trusted_hashes is None and docs is None:
+        loader = globals().get('__loader__')
+        archive = getattr(loader, 'archive', None)
+        if archive:
+            with zipfile.ZipFile(archive) as bundle:
+                if 'initial-sources.json' in bundle.namelist():
+                    trusted_hashes = json.loads(bundle.read('initial-sources.json'))
+    if trusted_hashes is not None and docs is None:
+        docs = initial_documents(root, trusted_hashes)
     if mode=='batch':
-        return batch(root, s.get('requests'))
+        return batch(root, s.get('requests'), docs)
     if docs is None and mode in ('list','search'):
         docs=inventory(root)
     if mode=='list':
@@ -201,6 +232,8 @@ def dispatch(root,s,docs=None):
             return {"hits":search_results(root,docs,s,con),"unreadable":notes}
         finally:con.close()
     p=local(root,s.get('source',''))
+    if docs is not None and p not in docs:
+        raise ValueError("requested file is absent or differs from the original project sources")
     if mode=='sheet':
         import openpyxl
         doc=openpyxl.load_workbook(p,read_only=True,data_only=False)
@@ -233,6 +266,9 @@ def dispatch(root,s,docs=None):
     raise ValueError('unknown source operation')
 
 if __name__=='__main__':
-    try: answer=dispatch(Path.cwd().resolve(),json.load(sys.stdin))
+    try:
+        request=json.load(sys.stdin)
+        root=Path.cwd().resolve()
+        answer=snapshot(root) if request.get('mode')=='initial_snapshot' else dispatch(root,request,trusted_hashes=request.pop('_initial_hashes',None))
     except Exception as e:answer={"error":f"{type(e).__name__}: {str(e)[:180]}"}
     print(json.dumps(answer,default=str,ensure_ascii=True))

@@ -101,6 +101,7 @@ class HarnessReviewTests(unittest.IsolatedAsyncioTestCase):
     self.assertNotIn("Workbook prepared", reply)
     flag = calls[0][0].index("--session")
     self.assertEqual(calls[0][0][flag + 1], calls[1][0][flag + 1])
+    self.assertNotEqual(pathlib.Path(calls[0][0][flag + 1]).parent.name, "agent")
 
   async def test_claimed_success_cannot_mask_missing_artifact_after_retry(self):
     failed = {"status": "failed", "checks": [{"path": "output/estimate.xlsx",
