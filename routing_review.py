@@ -40,17 +40,26 @@ def attach_rules(files, spec_dir, workdir, defaults):
                 rules.setdefault(key, {}).update(stored["rules"])
         except (ValueError, KeyError, TypeError, OSError):
             continue
+    from inlet_gate import trusted_policy
+    anchor_policy=trusted_policy(spec_dir)
     for original in files:
         spec = original.copy()
+        spec.pop("drawn_inlets", None)
         product = spec.get("generates")
+        if isinstance(product, dict):
+            product = dict(product)
+            product.pop("drawn_inlets", None)
+            spec["generates"] = product
         destination = product.get("name") if isinstance(product, dict) else spec.get("path")
         if isinstance(destination, str) and destination.lower().endswith(".ifc"):
             key = posixpath.normpath(posixpath.join(workdir, spec["path"]))
             geometry = {**rules.get(key, {}), **defaults}
             if isinstance(product, dict):
                 spec["generates"] = {**product, "routing": geometry}
+                if anchor_policy:spec["generates"]["drawn_inlets"]=anchor_policy
             else:
                 spec["routing"] = geometry
+                if anchor_policy:spec["drawn_inlets"]=anchor_policy
         result.append(spec)
     return result
 
@@ -59,9 +68,9 @@ GUIDANCE = (
     " You have a constructive planning tool. Call plan_ifc_networks action=schema to see the scene format. "
     "Derive row intervals, real inlets, terminal reach, section dimensions, allowed tiers and keepouts "
     "from project materials. Write a concise scene JSON and make the actual equipment and architectural "
-    "background first. You can use build_background(background_scene) or the background tool with your own source-cited scene. Use generate_ifc_from_scenes for a verified first delivery where available; for custom construction, embed the helpers in your own runnable generator, then invoke "
+    "background first. Keep physically distinct named feed/return systems separate even if their IFC segment class matches. When repeated rows share a distribution spine, supply finite tee run/branch takeoffs and fabrication clear lengths from the design, and compare real branched headers with a continuous run. Declare equipment_coverage for physical device rows and compare paired_corridors for pipework intended to share support space. If project drawings allow multiple vertical bands, supply source_tier_options and do not fix an unspecified inlet elevation; complete shapes and swept elbows must fit each band. Define a wall from its measured interior face; use wall thickness only when documented and place it outward. You can use build_background(background_scene) or the background tool with your own source-cited scene. Use generate_ifc_from_scenes for a verified first delivery where available; for custom construction, embed the helpers in your own runnable generator, then invoke "
     "model, report = realize_service_networks(model, scene), verify the returned status, attach any "
-    "required project properties to the new products and write the resulting model. Reopen and audit it. "
+    "required project properties to the new products and write the resulting model. Reopen it and run native IFC attribute and EXPRESS rules. If a rule names a superseded Axis, replace its representation at the generating edit and remove only an unreferenced former representation; retain shared maps, shapes and ports. "
     "If planning finds no feasible candidate, use its diagnostics, check the supplied geometry, and "
     "adjust the design without dropping any required equipment or coordination rule. "
     " This is an IFC routing assignment. Derive a coordinate and unit table from the supplied "

@@ -198,6 +198,7 @@ def build_background(scene):
     # Preserve source order among unmounted and mounted occurrences.
     for record in sorted(records,key=lambda r:bool(r.get("mount_under"))):
         tag=record["tag"]; mode=record["shape"];x,y,z=record["at"];yaw=record["yaw_deg"]; mount=record.get("mount_under")
+        surface=None
         if mode=="box":
             if mount:raise ValueError("mount_under is defined for vertical cylinders")
             sx,sy,h=_sc_vec(record["size"],3)
@@ -218,10 +219,32 @@ def build_background(scene):
                     raise ValueError(f"{tag}: specified height does not reach host soffit")
             else: h=_sc_num(record["height"],True)
             profile=make("IfcCircleProfileDef",ProfileType="AREA",Radius=diameter*scale/2)
+        elif mode=="inside_wall_face":
+            if record["ifc_class"]!="IfcWall" or mount:raise ValueError(f"{tag}: inside_wall_face is a wall datum")
+            sx=_sc_num(record["span"],True);h=_sc_num(record["height"],True)
+            side=record.get("outward_side")
+            if side not in ("positive_local_y","negative_local_y"):raise ValueError(f"{tag}: specify outward side from the drawing")
+            sign=1 if side=="positive_local_y" else -1
+            if "thickness" in record:
+                thickness=_sc_num(record["thickness"],True)
+                if record.get("thickness_status")=="unspecified":raise ValueError(f"{tag}: contradictory wall thickness")
+                theta=math.radians(yaw)
+                x-=sign*math.sin(theta)*thickness/2;y+=sign*math.cos(theta)*thickness/2
+                profile=make("IfcRectangleProfileDef",ProfileType="AREA",XDim=sx*scale,YDim=thickness*scale)
+            else:
+                if record.get("thickness_status")!="unspecified":raise ValueError(f"{tag}: provide thickness or its documented absence")
+                corners=[(-sx/2,0,0),(sx/2,0,0),(sx/2,0,h),(-sx/2,0,h)]
+                if sign>0:corners.reverse()
+                ring=make("IfcPolyLoop",Polygon=[pt(a) for a in corners])
+                face=make("IfcFace",Bounds=[make("IfcFaceOuterBound",Bound=ring,Orientation=True)])
+                surface=make("IfcFaceBasedSurfaceModel",FbsmFaces=[make("IfcConnectedFaceSet",CfsFaces=[face])])
         else: raise ValueError(f"{tag}: unsupported shape {mode}")
-        solid=make("IfcExtrudedAreaSolid",SweptArea=profile,Position=axes((0,0,0)),
-                   ExtrudedDirection=make("IfcDirection",DirectionRatios=(0.,0.,1.)),Depth=h*scale)
-        rep=make("IfcShapeRepresentation",ContextOfItems=body,RepresentationIdentifier="Body",RepresentationType="SweptSolid",Items=[solid])
+        if surface is None:
+            solid=make("IfcExtrudedAreaSolid",SweptArea=profile,Position=axes((0,0,0)),
+                       ExtrudedDirection=make("IfcDirection",DirectionRatios=(0.,0.,1.)),Depth=h*scale)
+            rep=make("IfcShapeRepresentation",ContextOfItems=body,RepresentationIdentifier="Body",RepresentationType="SweptSolid",Items=[solid])
+        else:
+            rep=make("IfcShapeRepresentation",ContextOfItems=body,RepresentationIdentifier="Body",RepresentationType="SurfaceModel",Items=[surface])
         cls=record["ifc_class"]
         obj=make(cls,GlobalId=gid("element",tag),Name=record.get("name",tag),Tag=tag,
                  ObjectPlacement=placement(storey.ObjectPlacement,(x,y,z),yaw),
@@ -232,6 +255,7 @@ def build_background(scene):
         if cls=="IfcDoor": obj.OverallWidth=sx*scale; obj.OverallHeight=h*scale
         for title,values in record["psets"].items():pset(obj,title,values,record["context"])
         obj.Description="Sources: "+"; ".join(scene["sources"][s] for s in record["evidence"])
+        if surface is not None:obj.Description+="; Documented bounded interior face; exterior thickness unspecified."
         if mount:
             make("IfcRelConnectsElements",GlobalId=gid("mounted",tag,mount),Name="Mounted to soffit",
                  RelatingElement=parts[mount],RelatedElement=obj)

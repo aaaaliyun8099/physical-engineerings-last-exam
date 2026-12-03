@@ -22,22 +22,48 @@ import zlib
 
 
 LIBRARY = ("geometry_audit","route_repair","fitting_geometry","rectilinear_planner",
-           "network_ifc","scene_background")
+           "network_ifc","scene_background","ifc_schema_validation","service_tiers","row_occupancy","tee_geometry","tee_network","tee_realize","branch_corridors")
 PLAN_CALL = "plan=plan_service_networks(archive,beam_width)"
 BLOB_LIMIT = 2 << 20
+
+
+def inlet_runtime_source(folder):
+    """Export only the geometry-side anchor audit and binding from the resolver."""
+    raw=(Path(folder)/"inlet_anchors.py").read_text(encoding="utf-8")
+    tree=ast.parse(raw);definitions={}
+    for node in tree.body:
+        if isinstance(node,(ast.FunctionDef,ast.ClassDef)):
+            definitions[node.name]=node
+        elif isinstance(node,(ast.ImportFrom,ast.Import)):
+            for n in node.names:definitions[n.asname or n.name.split(".")[0]]=node
+        elif isinstance(node,(ast.Assign,ast.AnnAssign)):
+            for ref in ast.walk(node):
+                if isinstance(ref,ast.Name) and isinstance(ref.ctx,ast.Store):definitions[ref.id]=node
+    needed=set();queue=["audit_ifc_inlets","bind_inlet_anchors"]
+    while queue:
+        key=queue.pop();node=definitions.get(key)
+        if node is None:
+            if key in ("audit_ifc_inlets","bind_inlet_anchors"):raise ValueError("missing inlet geometry API")
+            continue
+        if node in needed:continue
+        needed.add(node)
+        for ref in ast.walk(node):
+            if isinstance(ref,ast.Name) and isinstance(ref.ctx,ast.Load) and ref.id in definitions:queue.append(ref.id)
+    return "\n\n".join(ast.get_source_segment(raw,n) for n in tree.body if n in needed)+"\n"
 
 
 def library_source(folder):
     """Flatten only pinned intra-helper imports for an actual single-file deliverable."""
     chunks=[]
-    for name in LIBRARY:
+    for name in (*LIBRARY,"inlet_anchors"):
         f=Path(folder)/(name+".py")
-        s=f.read_text(encoding="utf-8"); lines=s.splitlines(keepends=True)
+        s=inlet_runtime_source(folder) if name=="inlet_anchors" else f.read_text(encoding="utf-8")
+        lines=s.splitlines(keepends=True)
         for node in ast.walk(ast.parse(s)):
             if isinstance(node,ast.ImportFrom) and node.module in LIBRARY+("__future__",):
-                if any(x.asname for x in node.names):raise ValueError("unsupported aliased helper import")
                 prefix=" "*node.col_offset
-                lines[node.lineno-1]=prefix+"pass  # inlined helper imports\n"
+                alias="; ".join(x.asname+"="+x.name for x in node.names if x.asname)
+                lines[node.lineno-1]=prefix+(alias or "pass  # inlined helper imports")+"\n"
                 for i in range(node.lineno,node.end_lineno):lines[i]="\n"
         chunks.append("# ---- "+name+".py ----\n"+"".join(lines))
     src="\n\n".join(chunks)
@@ -103,21 +129,25 @@ def _scene_curve_length(product, scale, fitting):
                 if rep.RepresentationIdentifier=='Body' for body in rep.Items if body.is_a('IfcExtrudedAreaSolid')]
         if len(solids)!=1:raise ValueError("route segment lacks one measured extrusion")
         return float(solids[0].Depth)*scale
-    arcs=[curve for rep in product.Representation.Representations if rep.RepresentationIdentifier=='Axis'
-          for curve in rep.Items if curve.is_a('IfcIndexedPolyCurve')]
-    if len(arcs)!=1:raise ValueError("fitting lacks one circular axis representation")
-    curve=arcs[0]
+    curves=[curve for rep in product.Representation.Representations if rep.RepresentationIdentifier=='Axis' for curve in rep.Items]
+    if not curves:raise ValueError("fitting has no measurable centreline axes")
     total=0.
-    for primitive in curve.Segments or ():
-        if not primitive.is_a('IfcArcIndex'):raise ValueError("non-circular fitting axis")
-        a,b,c=(curve.Points.CoordList[i-1] for i in primitive.wrappedValue)
-        ab,bc,ac=math.dist(a,b),math.dist(b,c),math.dist(a,c)
-        if min(ab,bc,ac)<=0:raise ValueError("degenerate fitting")
-        ca=(ab*ab+bc*bc-ac*ac)/(2*ab*bc)
-        middle=math.acos(max(-1.,min(1.,ca)))
-        if abs(math.sin(middle))<1e-9:raise ValueError("degenerate fitting axis")
-        radius=ac/(2*math.sin(middle))
-        total+=2*(math.pi-middle)*radius*scale
+    for curve in curves:
+        if curve.is_a('IfcPolyline'):
+            points=[p.Coordinates for p in curve.Points]
+            total+=sum(math.dist(a,b)*scale for a,b in zip(points,points[1:]))
+            continue
+        if not curve.is_a('IfcIndexedPolyCurve'):raise ValueError("unrecognized fitting centreline")
+        for primitive in curve.Segments or ():
+            pts=[curve.Points.CoordList[i-1] for i in primitive.wrappedValue]
+            if primitive.is_a('IfcLineIndex'):
+                total+=sum(math.dist(a,b)*scale for a,b in zip(pts,pts[1:]));continue
+            if not primitive.is_a('IfcArcIndex') or len(pts)!=3:raise ValueError("unrecognized fitting axis indices")
+            a,b,c=pts;ab,bc,ac=math.dist(a,b),math.dist(b,c),math.dist(a,c)
+            if min(ab,bc,ac)<=0:raise ValueError("degenerate fitting")
+            ca=(ab*ab+bc*bc-ac*ac)/(2*ab*bc);middle=math.acos(max(-1.,min(1.,ca)))
+            if abs(math.sin(middle))<1e-9:raise ValueError("degenerate fitting axis")
+            total+=2*(math.pi-middle)*ac/(2*math.sin(middle))*scale
     if total<=0:raise ValueError("empty fitting axis")
     return total
 
@@ -127,9 +157,12 @@ def _scene_build(output, capture=None):
     from pathlib import Path
     import ifcopenshell
     from ifcopenshell.util.unit import calculate_unit_scale
-    background,scene,beam,extra,_=_SCENE_DATA
+    background,scene,beam,extra,_,locked=_SCENE_DATA
     model,_,_,tags=build_background(background)
-    generated, report=realize_service_networks(model,scene,beam)
+    if scene.get("topology")=="branched":
+        generated,report=realize_branch_scene(model,scene,globals().get("_SCENE_BRANCH_PLAN"))
+    else:
+        generated, report=realize_service_networks(model,scene,beam)
     if report.get("status")!="applied":
         summary={k:report[k] for k in ("status","detail","blocked_services","time_limit_reached") if k in report}
         if report.get("status")=="no_plan":
@@ -157,6 +190,10 @@ def _scene_build(output, capture=None):
     with tempfile.TemporaryDirectory(prefix=".scene-ifc-",dir=output.parent) as stage:
         checked=Path(stage)/"model.ifc"
         write_model(generated,str(checked))
+        validation=validate_ifc_schema(checked)
+        if validation["status"]!="passed":
+            return {"status":"failed_schema" if validation["status"]=="failed" else "unverified",
+                    "detail":schema_explanation(validation),"schema_validation":validation}
         reopened=ifcopenshell.open(str(checked))
         if reopened.schema!="IFC4":raise ValueError("expected a reopened IFC4 model")
         schema_units={"mm":1.,"m":1000.}[scene["unit"]]
@@ -168,29 +205,41 @@ def _scene_build(output, capture=None):
             guard["separations"]=[{"services":c["services"],"minimum_mm":c["minimum"]*schema_units,
                                    "metric":"axis"} for c in scene["separations"]]
         checks=[audit_routes(reopened,guard)]
+        if locked:checks.append(audit_ifc_inlets(reopened,locked,wall_tolerance_mm=guard["overlap_tolerance_mm"]))
         if extra:checks.append(audit_routes(reopened,extra))
         for audit in checks:
             if audit["status"]!="passed":
                 return {"status":"failed_physics","detail":audit["summary"],"diagnostics":audit["diagnostics"][:6]}
         scale=1000*calculate_unit_scale(reopened)
+        pairing=paired_corridor_metrics(reopened,scene)
+        if pairing["status"]!="passed":
+            return {"status":"failed_physics","detail":"Sourced shared-corridor requirements were not met",
+                    "diagnostics":pairing["diagnostics"],"paired_corridors":pairing["pairs"]}
         lengths={}; count=0
         for name,meta in report["physical_products"].items():
             linear=sum(_scene_curve_length(reopened.by_guid(g),scale,False) for g in meta["segments"])
             curved=sum(_scene_curve_length(reopened.by_guid(g),scale,True) for g in meta["fittings"])
             length=linear+curved
-            if not math.isclose(length,report["services"][name]["measured_length_mm"],rel_tol=1e-7,abs_tol=.001):
+            planned_length=report["services"][name]["measured_length_mm"]
+            if planned_length is not None and not math.isclose(length,planned_length,rel_tol=1e-7,abs_tol=.001):
                 raise ValueError("reopened route length inconsistent with planned tangents and arcs")
             lengths[name]=length;count+=len(meta["segments"])+len(meta["fittings"])
         if capture:
             # This is the exact solved constructive plan for these scene data.
             # The replay keeps all calls to actual IFC constructors and all geometric audits.
-            clean={k:report[k] for k in ("units","weighted_length_mm","total_length_mm","services","pair_clearances")}
+            if "branch_skeletons" in report:
+                clean={"branch_skeletons":report["branch_skeletons"]}
+            else:
+                clean={k:report[k] for k in ("units","weighted_length_mm","total_length_mm","services","pair_clearances")}
             clean["status"]="planned"
             Path(capture).write_text(json.dumps(clean,allow_nan=False),encoding="utf-8")
         os.replace(checked,output)
     return {"status":"passed","length_mm":sum(lengths.values()),"lengths_mm":lengths,
             "service_count":len(lengths),"route_products":count,"background_tags":len(tags),
-            "physics":[a["summary"] for a in checks],
+            "schema_validation":validation,"paired_corridors":pairing["pairs"],"physics":[a["summary"] for a in checks],
+            "occupied_coverage":{k:v["occupied_coverage"] for k,v in report["physical_products"].items() if "occupied_coverage" in v},
+            "levels_mm":{k:v["level_mm"] for k,v in report["services"].items()},
+            "assignment":{s["name"]:s["selected_band"] for s in scene["services"] if "selected_band" in s},
             "min_coverage":{k:min(v["verified_coverage"].values()) for k,v in report["physical_products"].items()}}
 
 
@@ -211,13 +260,18 @@ def pack(obj):
     return base64.b64encode(zlib.compress(json.dumps(obj,allow_nan=False,separators=(",",":")).encode(),9)).decode()
 
 
-def script(library, data, sealed=None):
+def script(library, data, sealed=None, search_seconds=None):
     header="from __future__ import annotations\nimport base64,json,zlib\n"
     header+=f"_SCENE_DATA=json.loads(zlib.decompress(base64.b64decode({pack(data)!r})))\n"
     if sealed is not None:
         # Replay the search result captured by this action, never an input-supplied plan.
         header+=f"_SEALED_PLAN={pack(sealed)!r}\n"
-        library=library.replace(PLAN_CALL,"plan=json.loads(zlib.decompress(base64.b64decode(_SEALED_PLAN)))",1)
+        if "branch_skeletons" in sealed:
+            header+="_SCENE_BRANCH_PLAN=json.loads(zlib.decompress(base64.b64decode(_SEALED_PLAN)))['branch_skeletons']\n"
+        else:
+            library=library.replace(PLAN_CALL,"plan=json.loads(zlib.decompress(base64.b64decode(_SEALED_PLAN)))",1)
+    elif search_seconds is not None:
+        library=library.replace(PLAN_CALL,f"plan=plan_service_networks(archive,beam_width,{float(search_seconds)!r})",1)
     return header+library+"\n\n"+DRIVER
 
 
@@ -239,7 +293,7 @@ def run(script_path, ifc, capture, deadline):
         return {"status":"unverified","detail":f"generator produced no valid verification report (exit {proc.returncode})"}
 
 
-def generate_from_scenes(req, library, root, time_budget=180):
+def generate_from_scenes(req, library, root, time_budget=180, frozen_inlets=None):
     root=Path(root).resolve()
     if not isinstance(req,dict) or set(req)-{"background","routing","generator","variants","extra_audit","default_ifc"}:
         raise ValueError("unsupported request")
@@ -251,7 +305,18 @@ def generate_from_scenes(req, library, root, time_budget=180):
         raise ValueError("default IFC must be a simple .ifc filename")
     final=safe_path(root,req["generator"],".py")
     original=hashlib.sha256(final.read_bytes()).hexdigest() if final.is_file() else None
-    candidates=list(variations(route,req.get("variants",[{}])))
+    if route.get("tier_policy") and "variants" in req:raise ValueError("choose a source tier policy or explicit discrete variants")
+    if route.get("tier_policy"):
+        from service_tiers import tier_options
+        candidates=[(n,v,6) for n,v in tier_options(route,frozen_inlets)]
+        if not candidates:return {"status":"no_verified_generator","detail":"No envelope-compatible tier assignment in sourced bands","candidates":[]}
+    else:
+        candidates=list(variations(route,req.get("variants",[{}])))
+    if any(s.get("branch") for s in route["services"]):
+
+        branches=[(label+"-branch",{**v,"topology":"branched"},bw) for label,v,bw in candidates]
+        # A genuine complete network is prioritized; keep a continuous alternative for comparison.
+        candidates=branches[:2]+candidates[:1]+branches[2:3]
     final.parent.mkdir(exist_ok=True,parents=True)
     until=time.monotonic()+time_budget
     notes=[];success=[]
@@ -260,9 +325,16 @@ def generate_from_scenes(req, library, root, time_budget=180):
         for i,(label,variant,beam) in enumerate(candidates):
             folder=scratch/str(i);folder.mkdir()
             f=folder/"draft.py"; model=folder/"scratch.ifc"; capture=folder/"computed-path.json"
-            data=[bg,variant,beam,extra,default];f.write_text(script(library,data),encoding="utf-8")
-            # Reserve time for one independent deterministic replay before publishing.
-            remaining=max(0,until-time.monotonic());budget=min(80.,max(0.,remaining-min(15.,remaining/3))/(len(candidates)-i))
+            data=[bg,variant,beam,extra,default,frozen_inlets]
+            # Give a physical solve time to finish. Equal slices can interrupt *all*
+            # four large alternatives before even the first complete IFC is ready.
+            remaining=max(0,until-time.monotonic())
+            budget=min(85.,max(0.,remaining-min(20.,time_budget/3)))
+            if budget<6:
+                notes.append({"name":label,"status":"not_attempted","detail":"time reserved for sealed-plan validation"})
+                continue
+            solve_seconds=min(50.,max(.2,budget-min(15.,budget*.28)))
+            f.write_text(script(library,data,search_seconds=solve_seconds),encoding="utf-8")
             started=time.monotonic()
             report=run(f,model,capture,started+budget)
             notes.append({"name":label,"seconds":round(time.monotonic()-started,3),**report})

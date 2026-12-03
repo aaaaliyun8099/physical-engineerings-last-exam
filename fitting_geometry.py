@@ -136,17 +136,38 @@ def add_tangent_elbow(model,first_global_id,second_global_id,bend_radius_mm,serv
         rotate=lambda q: np.cross(rot_axis,q)+rot_axis*np.dot(rot_axis,q)
         if abs(np.dot(rotate(x),out_x))<1-1e-6 or abs(np.dot(rotate(y),out_y))<1-1e-6:
             return reject("rectangular profile roll differs at the two tangent faces")
-        # The fixed reference is the bend-plane normal, perpendicular to the
-        # tangent along the complete arc. A 2D profile placement carries roll.
-        basis_y=np.cross(-u,rot_axis)
-        ref2=[float(np.dot(x,rot_axis)),float(np.dot(x,basis_y))]
-        profile_position=f("IfcAxis2Placement2D",Location=f("IfcCartesianPoint",Coordinates=(0.,0.)),
-                           RefDirection=f("IfcDirection",DirectionRatios=tuple(ref2)))
-        flat=f("IfcRectangleProfileDef",ProfileType="AREA",Position=profile_position,
-               XDim=profiles[0].XDim,YDim=profiles[0].YDim)
-        solid=f("IfcFixedReferenceSweptAreaSolid",SweptArea=flat,Position=_fit_frame(copy,np.eye(4)),
-                Directrix=arc,FixedReference=f("IfcDirection",DirectionRatios=tuple(map(float,rot_axis))))
-        body_type="AdvancedSweptSolid"
+        if abs(u[2])<1e-8 and abs(v[2])<1e-8 and max(abs(x[2]),abs(y[2]))>1-1e-7:
+            # Horizontal planar elbow: use an exact annular sector and the
+            # measured vertical tangent-face dimension. This eliminates kernel
+            # ambiguity in the FixedReference sweep's rectangular profile roll.
+            width_raw,height_raw=(profiles[0].XDim,profiles[0].YDim) if abs(y[2])>.99 else (profiles[0].YDim,profiles[0].XDim)
+            half=float(width_raw)*scale/2
+            if radius<=half:return reject("specified bend radius does not leave a positive inside radius")
+            e1=(tangent1-center)/radius;e2=(tangent2-center)/radius
+            def xy(rad,angle):
+                pt=center+rad*(math.cos(angle)*e1+math.sin(angle)*e2)
+                return local(pt)[:2]
+            outer=[xy(radius+half,t) for t in (0.,math.pi/4,math.pi/2)]
+            inner=[xy(radius-half,t) for t in (math.pi/2,math.pi/4,0.)]
+            outline=f("IfcIndexedPolyCurve",Points=f("IfcCartesianPointList2D",CoordList=outer+inner),
+                Segments=[f("IfcArcIndex",(1,2,3)),f("IfcLineIndex",(3,4)),f("IfcArcIndex",(4,5,6)),f("IfcLineIndex",(6,1))],SelfIntersect=False)
+            prof=f("IfcArbitraryClosedProfileDef",ProfileType="AREA",OuterCurve=outline)
+            base=np.eye(4); base[2,3]=-float(height_raw)/2
+            solid=f("IfcExtrudedAreaSolid",SweptArea=prof,Position=_fit_frame(copy,base),
+                    ExtrudedDirection=f("IfcDirection",DirectionRatios=(0.,0.,1.)),Depth=float(height_raw))
+            body_type="SweptSolid"
+        else:
+            # The fixed reference is the bend-plane normal, perpendicular to the
+            # tangent along the complete arc. A 2D profile placement carries roll.
+            basis_y=np.cross(-u,rot_axis)
+            ref2=[float(np.dot(x,rot_axis)),float(np.dot(x,basis_y))]
+            profile_position=f("IfcAxis2Placement2D",Location=f("IfcCartesianPoint",Coordinates=(0.,0.)),
+                               RefDirection=f("IfcDirection",DirectionRatios=tuple(ref2)))
+            flat=f("IfcRectangleProfileDef",ProfileType="AREA",Position=profile_position,
+                   XDim=profiles[0].XDim,YDim=profiles[0].YDim)
+            solid=f("IfcFixedReferenceSweptAreaSolid",SweptArea=flat,Position=_fit_frame(copy,np.eye(4)),
+                    Directrix=arc,FixedReference=f("IfcDirection",DirectionRatios=tuple(map(float,rot_axis))))
+            body_type="AdvancedSweptSolid"
     area=f("IfcShapeRepresentation",ContextOfItems=body_rep.ContextOfItems,RepresentationIdentifier="Body",RepresentationType=body_type,Items=[solid])
     axrep=f("IfcShapeRepresentation",ContextOfItems=body_rep.ContextOfItems,RepresentationIdentifier="Axis",RepresentationType="Curve3D",Items=[arc])
     fitting_cls=one.is_a().replace("Segment","Fitting")

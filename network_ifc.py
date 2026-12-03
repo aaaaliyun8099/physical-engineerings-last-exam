@@ -30,13 +30,14 @@ def _routing_background(model,scene):
     from geometry_audit import _ga_collect
     # Bounds are conservative; an IFC wall with an opening may require measured
     # component boxes supplied in the brief. The final new solids are still audited.
-    if scene.get("background_obstacles","ifc_bounds")=="declared":return scene
+    from row_occupancy import attach_row_footprints
+    if scene.get("background_obstacles","ifc_bounds")=="declared":return attach_row_footprints(model,scene)
     if scene.get("background_obstacles","ifc_bounds")!="ifc_bounds":raise ValueError("invalid background_obstacles mode")
     if not any(e.Representation for e in model.by_type("IfcElement")):return scene
     _,items,missing,_,_=_ga_collect(model,{},False)
     if missing: raise ValueError(f"unable to inspect {missing} existing body geometries for routing")
     factor={"mm":1.,"m":1000.}[scene["unit"]]
-    copied=dict(scene);copied["obstacles"]=list(scene.get("obstacles",[]))
+    copied=attach_row_footprints(model,dict(scene),items);copied["obstacles"]=list(scene.get("obstacles",[]))
     for o,lo,hi,*_ in items.values():
         copied["obstacles"].append({"box":[float(x)/factor for x in (*lo,*hi)]})
     return copied
@@ -67,7 +68,7 @@ def _routing_sets(model,product,definitions,fields,scale):
         f("IfcRelDefinesByProperties",GlobalId=_routing_guid(product,title,"defines"),RelatedObjects=[product],RelatingPropertyDefinition=prop)
 
 
-def realize_service_networks(model,scene,beam_width=6):
+def realize_service_networks(model,scene,beam_width=6,prepared_plan=None):
     """Return (new ifcopenshell.file, measurements); on failure return an unchanged copy.
 
     The model must already contain its spatial hierarchy and real background.
@@ -97,7 +98,11 @@ def realize_service_networks(model,scene,beam_width=6):
         if len(storeys)!=1:return reject("select one existing storey by Name or GlobalId")
         storey_id=storeys[0].GlobalId
         archive=_routing_background(out,scene)
-        plan=plan_service_networks(archive,beam_width)
+        if prepared_plan is None:
+            plan=plan_service_networks(archive,beam_width)
+        else:
+            import copy
+            plan=copy.deepcopy(prepared_plan)
         if plan["status"]!="planned":return ifc.file.from_string(original),plan
         eligible={"IfcPipeSegment","IfcCableCarrierSegment","IfcCableSegment","IfcDuctSegment"}
         all_guids=[];physical_metadata={}; fittings=0
@@ -173,6 +178,8 @@ def realize_service_networks(model,scene,beam_width=6):
         conflict=tree.clash_intersection_many(routed,[r[0] for r in items.values()],tolerance=max(eps,tol)/1000.,check_all=True)
         bad=[c for c in conflict if c.a.id()!=c.b.id() and c.distance*1000>max(eps,tol)+1e-5]
         if bad:return reject(f"reopened model: generated #{bad[0].a.id()} intersects #{bad[0].b.id()} by {bad[0].distance*1000:.2f} mm")
+        from row_occupancy import occupied_cover,attach_row_footprints
+        final_footprints=attach_row_footprints(out,scene,items).get("_measured_footprints_mm",{})
         for s in scene["services"]:
             label=s["name"];r=plan["services"][label]
             checked=audit_routes(out,{"check_connectivity":True,"check_ports":True,"require_entry_ports":True,
@@ -189,6 +196,11 @@ def realize_service_networks(model,scene,beam_width=6):
                        tuple((q[0],q[1],q[2]) if axis=="x" else (q[1],q[0],q[2]))) for p,q in axes]
             observed=_rp_coverage(measured_rows,straight,s["row_reach"]*sf)
             if not observed or min(observed.values())+1e-7<s["row_fraction"]:return reject(f"{label}: reopened row coverage deficient")
+            if final_footprints:
+                physical=occupied_cover(measured_rows,straight,s["row_reach"]*sf,final_footprints)
+                if any(min(o["width_fraction"],o["device_fraction"])+1e-7<s["row_fraction"] for o in physical.values()):
+                    return reject(f"{label}: reopened occupied-width/device-centre coverage deficient")
+                elements["occupied_coverage"]=physical
             observed_gaps={}
             for t in s.get("terminals",[]):
                 box=[q*sf for q in t["box"]]

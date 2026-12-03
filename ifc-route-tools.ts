@@ -58,12 +58,32 @@ function request(command: string, timeout=125): Promise<any> {
   });
 }
 
+async function drawnInletPolicy():Promise<{required:boolean,anchors:any}|undefined> {
+  const required=process.env.PLE_INLET_REQUIRED==="1";
+  const file=process.env.PLE_INLET_LOCK_FILE;
+  if(!file)return required?{required,anchors:null}:undefined;
+  try{
+    const record=JSON.parse(await readFile(file,"utf8"));
+    if(record.version!==1||!record.fingerprint||!record.services||!Object.keys(record.services).length)throw new Error("invalid immutable inlet contract");
+    return {required,anchors:record};
+  } catch(e:any){
+    if(e.code==="ENOENT")return required?{required,anchors:null}:undefined;
+    return {required:true,anchors:null};
+  }
+}
+
 async function runIfcAuthorTool(args: Record<string, unknown>){
   const dir=process.env.PLE_IFC_SOURCE_DIR!;
   const names=["geometry_audit","route_repair","fitting_geometry","rectilinear_planner","network_ifc","scene_background"];
   const pieces=await Promise.all(names.map(async n=>
     (await readFile(path.join(dir,n+".py"),"utf8")).split("\n").filter(line=>!/^\s*from (geometry_audit|route_repair|fitting_geometry|rectilinear_planner|network_ifc) import /.test(line)).join("\n")));
-  const library=deflateSync(Buffer.from(pieces.join("\n\n"),"utf8")).toString("base64");
+  const compiled=process.env.PLE_SCENE_LIBRARY?await readFile(process.env.PLE_SCENE_LIBRARY,"utf8"):pieces.join("\n\n");
+  const library=deflateSync(Buffer.from(compiled,"utf8")).toString("base64");
+  args={...args};delete args._trusted_inlets;
+  const scope=await drawnInletPolicy();
+  if(args.network && ["plan","apply","embed"].includes(String(args.action)) && scope?.required && !scope.anchors)
+    return {content:[{type:"text" as const,text:JSON.stringify({status:"unverified",detail:"Freeze the project drawing inlets with declare_drawn_inlets before constructing a routed network."})}],details:{}};
+  if(args.network && scope?.anchors)args={...args,_trusted_inlets:scope.anchors};
   const code=await readFile(path.join(dir,"ifc_fitting_action.py"),"utf8");
   const command="cd "+quote(process.env.TASK_WORKDIR||"/")+" && printf '%s' "+quote(JSON.stringify({...args,library}))+" | python3 -I -c "+quote(code);
   const result=await request(command,285);
@@ -73,6 +93,25 @@ async function runIfcAuthorTool(args: Record<string, unknown>){
 }
 
 export default function registerAudit(pi: ExtensionAPI) {
+  if (process.env.PLE_SCENE_DRIVER && process.env.PLE_SCENE_STATE) {
+    pi.registerTool({
+      name:"stabilize_ifc_generator_ids",label:"Verify and stabilize fresh IFC GlobalIds",
+      description:"Explicit opt-in for a current-task authored IFC generator with suspected nondeterministic fresh IDs. Replays it, checks all other STEP bytes, preserves stable identities, verifies native EXPRESS and requires two identical revised IFCs. Use only when fresh GlobalIds are a real issue.",
+      parameters:Type.Object({generator:Type.String({minLength:1,maxLength:1024}),
+        source:Type.String({minLength:1,maxLength:1000,description:"Observed reason to investigate repeated outputs"})}),
+      async execute(_id,args){
+        if(!args.source.trim())throw new Error("Describe the observed repeatability issue");
+        const marker=JSON.parse(await readFile(process.env.PLE_SCENE_STATE!,"utf8"));
+        const driver=await readFile(process.env.PLE_SCENE_DRIVER!,"utf8");
+        const body={operation:"stabilize_ids",generator:args.generator,initial:marker.initial||{},seconds:500};
+        const command="cd "+quote(process.env.TASK_WORKDIR!)+" && printf '%s' "+quote(JSON.stringify(body))+
+          " | python3 -I -c "+quote(driver)+" 2>/dev/null";
+        const result=await request(command,510);
+        if(result.timed_out||result.truncated||result.exit_code!==0)throw new Error("Repeatability verification did not complete");
+        return {content:[{type:"text" as const,text:JSON.stringify(JSON.parse(result.output))}],details:{}};
+      },
+    });
+  }
   if (process.env.PLE_SCENE_DRIVER && process.env.PLE_SCENE_STATE) {
     pi.registerTool({
       name:"generate_ifc_from_scenes", label:"Build and verify the IFC generator",
@@ -116,7 +155,11 @@ export default function registerAudit(pi: ExtensionAPI) {
           try{const r=JSON.parse(await readFile(file,"utf8"));if(r.delivery===abs(args.generator))Object.assign(frozen,r.rules);}
           catch(e:any){if(e.code!=="ENOENT")throw e;}
         }
-        spec={...spec,generates:{...spec.generates,name,routing:{...spec.generates?.routing,...frozen}}};
+        if(spec.generates)delete spec.generates.drawn_inlets;
+        delete spec.drawn_inlets;
+        const scoped=await drawnInletPolicy();
+        if(scoped?.required&&!scoped.anchors)return {content:[{type:"text" as const,text:JSON.stringify({status:"needs_inlet_evidence",detail:"Declare drawing-derived inlets from the original sources first."})}],details:{}};
+        spec={...spec,generates:{...spec.generates,name,routing:{...spec.generates?.routing,...frozen},...(scoped?{drawn_inlets:scoped}:{})}};
         const generation:any={generator:args.generator,background:marker.background,routing:marker.routing};
         if(args.extra_audit)generation.extra_audit=args.extra_audit;
         if(args.variants)generation.variants=args.variants;
@@ -203,7 +246,8 @@ export default function registerAudit(pi: ExtensionAPI) {
       }
       const fixed = JSON.parse(process.env.PLE_IFC_BRIEF_RULES!);
       const routing = {...frozen, ...fixed};
-      const contract = {files: [{path: args.model, routing}], timeout_seconds: 120};
+      const scoped=await drawnInletPolicy();
+      const contract = {files: [{path: args.model, routing,...(scoped?{drawn_inlets:scoped}:{})}], timeout_seconds: 120};
       const checker = await readFile(process.env.PLE_IFC_CHECKER!, "utf8");
       const command = "cd " + quote(workdir) + " && printf '%s' " + quote(JSON.stringify(contract)) +
         " | python3 -I -c " + quote(checker) + " 2>/dev/null";

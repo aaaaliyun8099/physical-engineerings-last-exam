@@ -6,6 +6,7 @@ Output coordinates and lengths use mm. This is a bounded search over feasible
 candidates, not a proof of global optimality. Obstacles are conservative boxes.
 """
 import itertools
+from functools import lru_cache
 import math
 import time
 
@@ -13,7 +14,9 @@ PLAN_EPS = 1e-6
 
 
 def _rp_length(a,b):
-    return sum(abs(x-y) for x,y in zip(a,b))
+    if len(a)!=3 or len(b)!=3:
+        return sum(abs(x-y) for x,y in zip(a,b))
+    return abs(a[0]-b[0])+abs(a[1]-b[1])+abs(a[2]-b[2])
 
 
 def _rp_clip(value,lo,hi):
@@ -38,7 +41,8 @@ def _rp_simplify(points):
 
 
 def _rp_box(points,pad):
-    return tuple(min(p[k] for p in points)-pad[k] for k in range(3))+tuple(max(p[k] for p in points)+pad[k] for k in range(3))
+    xyz=tuple(zip(*points))
+    return tuple(min(v)-p for v,p in zip(xyz,pad))+tuple(max(v)+p for v,p in zip(xyz,pad))
 
 
 def _rp_segbox(a,b,width,height):
@@ -51,7 +55,7 @@ def _rp_segbox(a,b,width,height):
 
 def _rp_gap(a,b):
     """Signed largest separating-axis gap. Positive meets an any-axis clearance."""
-    return max(max(a[k]-b[k+3],b[k]-a[k+3]) for k in range(3))
+    return max(a[0]-b[3],b[0]-a[3],a[1]-b[4],b[1]-a[4],a[2]-b[5],b[2]-a[5])
 
 
 def _rp_dist(seg,box):
@@ -60,21 +64,34 @@ def _rp_dist(seg,box):
     return math.sqrt(sum(max(0.,box[k]-max(a[k],b[k]),min(a[k],b[k])-box[d+k])**2 for k in range(d)))
 
 
+@lru_cache(maxsize=4096)
+def _rp_corner(a,p,b,r):
+    """Reusable bend tangencies for adjacent candidates with a common route prefix."""
+    len_a,len_b=_rp_length(a,p),_rp_length(b,p)
+    u=tuple((x-y)/len_a for x,y in zip(a,p))
+    v=tuple((x-y)/len_b for x,y in zip(b,p))
+    if abs(sum(x*y for x,y in zip(u,v)))>PLAN_EPS:return None
+    t1=tuple(x+r*d for x,d in zip(p,u));t2=tuple(x+r*d for x,d in zip(p,v))
+    center=tuple(x+r*(aa+bb) for x,aa,bb in zip(p,u,v))
+    mid=tuple(x-r*(aa+bb)/math.sqrt(2) for x,aa,bb in zip(center,u,v))
+    return p,t1,mid,t2
+
+
 def _rp_geometry(path,w,h,r):
-    """Give tangent straights, conservative elbow envelopes, port centres and actual arc length."""
+    key=tuple(p if isinstance(p,tuple) else tuple(p) for p in path)
+    return _rp_geometry_cached(key,w,h,r)
+
+
+@lru_cache(maxsize=1024)
+def _rp_geometry_cached(path,w,h,r):
+    """Memoized geometry is read-only; caller-specific end reservations use a copy."""
     if len(path)<2:return None
     trim=[[list(a),list(b)] for a,b in zip(path,path[1:])]
     elbows=[]
-    for a,p,b in zip(path,path[1:],path[2:]):
-        u=tuple((x-y)/_rp_length(a,p) for x,y in zip(a,p))
-        v=tuple((x-y)/_rp_length(b,p) for x,y in zip(b,p))
-        if abs(sum(x*y for x,y in zip(u,v)))>PLAN_EPS:return None
-        t1=tuple(x+r*d for x,d in zip(p,u));t2=tuple(x+r*d for x,d in zip(p,v))
-        i=len(elbows);trim[i][1]=t1;trim[i+1][0]=t2
-        # For a 90 degree bend, its centre lies opposite the corner from both tangent points.
-        center=tuple(x+r*(aa+bb) for x,aa,bb in zip(p,u,v))
-        mid=tuple(x-r*(aa+bb)/math.sqrt(2) for x,aa,bb in zip(center,u,v))
-        elbows.append((p,t1,mid,t2))
+    for i,(a,p,b) in enumerate(zip(path,path[1:],path[2:])):
+        result=_rp_corner(a,p,b,r)
+        if result is None:return None
+        _,t1,_,t2=result;trim[i][1]=t1;trim[i+1][0]=t2;elbows.append(result)
     boxes=[]
     for i,((a,b),(t1,t2)) in enumerate(zip(zip(path,path[1:]),trim)):
         if sum((y-x)*(v-u) for x,y,u,v in zip(a,b,t1,t2))<=PLAN_EPS:return None
@@ -169,14 +186,33 @@ def _rp_headers(group,svc,z,bounds,obstacles):
     for box,radius in svc["targets"].values():
         d=len(box)//2
         xs.extend([_rp_clip(box[0]-radius-length,left_min,left_max), _rp_clip(box[d]+radius,left_min,left_max)])
+    occupied=svc.get("footprints",{})
+    if occupied:
+        from row_occupancy import occupied_needed_end
+        xs.extend(a for _,a,b,_ in group)
+        for name,a,b,_ in group:
+            spans=occupied[name]
+            # Symmetric right-biased start with enough equipment remaining.
+            reverse=occupied_needed_end([(-hi,-lo) for lo,hi in spans],-max(b,max(hi for _,hi in spans)),f)
+            if reverse is not None:xs.append(-reverse)
     xs=_rp_unique(xs)
     headers=[]
     for y in sorted(_rp_unique(ys),key=lambda k:abs(k-mid))[:12]:
         for x in xs:
+            needed_length=length
+            if occupied:
+                right=[]
+                for row_id,row_x,row_end,_ in group:
+                    required=occupied_needed_end(occupied[row_id],x,f)
+                    nominal=max(x,row_x)+(row_end-row_x)*f
+                    if required is None or nominal>row_end+PLAN_EPS:break
+                    right.append(max(required,nominal))
+                if len(right)!=len(group):continue
+                needed_length=max(right)-x
             for pad in _rp_unique([r,0.]):
                 # Guard coverage even if both ends become trimmed bend tangencies.
-                lo=max(bounds[0],x-pad);hi=min(bounds[2],x+length+pad)
-                if hi-lo<length-PLAN_EPS:continue
+                lo=max(bounds[0],x-pad);hi=min(bounds[2],x+needed_length+pad)
+                if hi-lo<needed_length-PLAN_EPS:continue
                 a,b=(lo,y,z),(hi,y,z)
                 box=_rp_segbox(a,b,svc["w"],svc["h"])
                 if all(_rp_gap(box,ob)>=gap-PLAN_EPS for ob,gap in obstacles):
@@ -261,6 +297,10 @@ def _rp_finish(path,svc,bounds,obstacles,rows):
         if not pending:
             fractions=_rp_coverage(rows,straight,svc["reach"])
             if min(fractions.values(),default=1.)+1e-9<svc["fraction"]:return None
+            if svc.get("footprints"):
+                from row_occupancy import occupied_cover
+                actual=occupied_cover(rows,straight,svc["reach"],svc["footprints"])
+                if any(min(z["width_fraction"],z["device_fraction"])+1e-7<svc["fraction"] for z in actual.values()):return None
             terminals={name:min(_rp_dist(s,box) for s in straight) for name,(box,r) in svc["targets"].items()}
             return {"path":path,"straight":straight,"elbows":bends,"boxes":boxes,"length":length,
                     "row_coverage":fractions,"terminal_gaps":terminals,"margin":gap,"level":z}
@@ -446,7 +486,8 @@ def _rp_parse(scene):
                   "h":_rp_num(s["height"],"section height")*factor,"r":_rp_num(s["bend_radius"],"bend radius")*factor,
                   "reach":_rp_num(s["row_reach"],"row reach")*factor,"fraction":_rp_num(s["row_fraction"],"coverage fraction"),
                   "entry":coordinates(s["entry"]),"levels":levels,"targets":{},
-                  "weight":_rp_num(s.get("weight",1.),"unit length weighting")}
+                  "weight":_rp_num(s.get("weight",1.),"unit length weighting"),
+                  "footprints":scene.get("_measured_footprints_mm",{})}
         if not levels or len(levels)>12 or not required["name"] or min(required["w"],required["h"],required["weight"])<=0 or required["reach"]<0:
             raise ValueError("invalid service dimensions, weight or permitted elevations")
         if required["r"]<=max(required["w"],required["h"])/2 or not 0<required["fraction"]<=1:
@@ -475,6 +516,8 @@ def plan_service_networks(scene,beam_width=6,max_seconds=50):
     against the declared keepouts, other planned services, room edges and itself.
     The same-tier connector search is bounded. Failure is not proof of infeasibility.
     """
+    _rp_corner.cache_clear()
+    _rp_geometry_cached.cache_clear()
     try:
         axis,bounds,rows,obs,services,separations=_rp_parse(scene)
         if type(beam_width) is not int or not 1<=beam_width<=32:raise ValueError("beam_width must be 1?32")

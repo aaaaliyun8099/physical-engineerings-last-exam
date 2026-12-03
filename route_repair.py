@@ -54,6 +54,18 @@ def _r_junction_cuts(model, requirements):
     return items,segments,changes,scale,precision
 
 
+def _r_replace_axis(model, definition, new_axis):
+    """Replace only this product's Axis; retire previous representations only when detached."""
+    existing = list(definition.Representations)
+    previous = [r for r in existing if str(r.RepresentationIdentifier).casefold() == "axis"]
+    definition.Representations = [r for r in existing if r not in previous] + [new_axis]
+    for old in previous:
+        # Shared axes, mapped representations and shape aspects still have incoming references.
+        # Delete only the superseded representation itself, never its context or shared geometry.
+        if old != new_axis and model.get_total_inverses(old) == 0:
+            model.remove(old)
+
+
 def _r_apply_cuts(model, segments, changes, scale):
     import numpy as np
     from ifcopenshell.util.placement import get_axis2placement
@@ -103,7 +115,7 @@ def _r_apply_cuts(model, segments, changes, scale):
         axis=model.create_entity("IfcShapeRepresentation",ContextOfItems=rep.ContextOfItems,
                                  RepresentationIdentifier="Axis",RepresentationType="Curve3D",
                                  Items=[model.create_entity("IfcPolyline",Points=points)])
-        o.Representation.Representations=[r for r in o.Representation.Representations if r.RepresentationIdentifier!="Axis"]+[axis]
+        _r_replace_axis(model, o.Representation, axis)
         edits.append({"id":i,"element":str(o.Name or o.GlobalId),"service":group,
                       "trim_start_mm":round(start,4),"trim_end_mm":round(end,4)})
     return edits

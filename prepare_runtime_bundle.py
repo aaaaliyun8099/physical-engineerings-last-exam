@@ -14,7 +14,7 @@ def main():
         "delivery_contract.py","check_deliverables.py","geometry_audit.py","ifc-route-tools.ts",
         "ifc_fitting_action.py","route_repair.py","routing_review.py","fitting_geometry.py",
         "rectilinear_planner.py","network_ifc.py","scene_background.py",
-        "generate_from_scenes.py","scene_action.py","scene_recovery.py",
+        "generate_from_scenes.py","scene_action.py","scene_recovery.py","ifc_schema_validation.py","stable_ifc_ids.py","ifc_id_stability.py","inlet_gate.py","inlet_anchors.py","inlet-rules.ts","service_tiers.py","row_occupancy.py","tee_geometry.py","tee_network.py","tee_realize.py","branch_corridors.py",
     }
     for name in keep:
         member=source/name

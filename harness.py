@@ -47,6 +47,7 @@ import taskbridge
 from delivery_contract import from_brief, merge_files
 from routing_review import GUIDANCE, attach_rules, routing_rules
 import scene_recovery
+import inlet_gate
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
@@ -244,19 +245,17 @@ class Run:
 
 
 def checker_source(*, geometry=False):
-  checker = (HERE / "check_deliverables.py").read_text(encoding="utf-8")
+  """Build a self-contained checker for execution in the task's filesystem."""
+  parts=["import sys,types"]
+  modules=[("ifc_schema_validation",(HERE/"ifc_schema_validation.py").read_text(encoding="utf-8"))]
   if geometry:
-    # The evaluator runs a single Python command inside the task. Load our
-    # read-only geometry module there, with the task's own ifcopenshell.
-    module = (HERE / "geometry_audit.py").read_text(encoding="utf-8")
-    checker = (
-        "import sys,types\n"
-        "_geom=types.ModuleType('geometry_audit')\n"
-        "sys.modules['geometry_audit']=_geom\n"
-        f"exec(compile({module!r}, 'geometry_audit.py', 'exec'), _geom.__dict__)\n"
-        + checker
-    )
-  return checker
+    from generate_from_scenes import inlet_runtime_source
+    modules.extend([("geometry_audit",(HERE/"geometry_audit.py").read_text(encoding="utf-8")),
+                    ("inlet_anchors",inlet_runtime_source(HERE))])
+  for name,code in modules:
+    parts.append(f"_module=types.ModuleType({name!r});sys.modules[{name!r}]=_module")
+    parts.append(f"exec(compile({code!r},{name+'.py'!r},'exec'),_module.__dict__)")
+  return "\n".join(parts)+"\n"+(HERE/"check_deliverables.py").read_text(encoding="utf-8")
 
 
 async def check_files(
@@ -332,7 +331,7 @@ async def review_outputs(
       fallback = await scene_recovery.recover(session, contract_path.parent, outputs, result)
       if fallback is not None:
         state = fallback.get("status", "unverified")
-        tried_scene = state not in ("no_pair","incomplete_pair")
+        tried_scene = state not in ("no_pair","incomplete_pair","needs_inlet_evidence")
         await session.log(f"deterministic scene recovery: {state}")
         if state == "installed":
           result = await inspect(outputs)
@@ -419,6 +418,8 @@ async def solve(session: taskbridge.Session) -> str:
         pathlib.Path(scratch) / "work",
     )
     agent_dir.mkdir()
+    # Pi migrates root-level JSONL sessions on startup. Use a persistent subdirectory across repairs.
+    (agent_dir / "runs").mkdir()
     work.mkdir()
     async with taskbridge.Relay(session) as relay:
       env = relay.env()
@@ -439,7 +440,8 @@ async def solve(session: taskbridge.Session) -> str:
       geometry_defaults = routing_rules(session.instruction) if review else None
       scene_guidance = ""
       if geometry_defaults is not None:
-        scene_guidance = await scene_recovery.prepare(session, agent_dir, HERE, env, explicit)
+        inlet_note = await inlet_gate.prepare(session, agent_dir, HERE, env)
+        scene_guidance = inlet_note + await scene_recovery.prepare(session, agent_dir, HERE, env, explicit)
         script = agent_dir / "ifc-review.py"
         script.write_text(checker_source(geometry=True), encoding="utf-8")
         env["PLE_IFC_CHECKER"] = str(script)
@@ -456,7 +458,7 @@ async def solve(session: taskbridge.Session) -> str:
           "--print",
           "--mode",
           "json",
-          *(["--session", str(agent_dir / "task.jsonl")] if review else ["--no-session"]),
+          *(["--session", str(agent_dir / "runs" / "task.jsonl")] if review else ["--no-session"]),
           "-nc",
           "-ns",
           "-np",
@@ -477,7 +479,7 @@ async def solve(session: taskbridge.Session) -> str:
         if review:
           args.extend(["-e", str(HERE / "delivery-progress.ts")])
           if geometry_defaults is not None:
-            args.extend(["-e", str(HERE / "ifc-route-tools.ts")])
+            args.extend(["-e", str(HERE / "ifc-route-tools.ts"), "-e", str(HERE / "inlet-rules.ts")])
             note += GUIDANCE + scene_guidance
           if first or not contract_path.exists():
             args.extend(["-e", str(HERE / "review-tools.ts")])

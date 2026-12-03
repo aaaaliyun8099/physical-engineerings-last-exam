@@ -93,7 +93,75 @@ NETWORK_SCHEMA = {
 }
 
 
+NETWORK_SCHEMA["source_tier_options"]={
+    "tier_policy":{"source":"evidence for selectable elevations","bands":{"band":{"bottom":"outer-envelope lower elevation","top":"upper elevation","source":"drawing/criterion"}},
+    "services":{"service name":{"source":"this service is allowed here","entry_z":"preserve or source_xy_only (requires independently frozen XY to release a 3D guess)",
+        "allowed":[{"band":"band","clear_below":"required bottom gap","clear_above":"required upper gap"}]}},
+    "band_separations":"optional [{services:[a,b],band,minimum,source}]",
+    "clear_below_services":"optional [{service,band,minimum,source}] for access below an envelope"},
+    "selection":"All dimensions use routing scene units; physical envelope, pair spacing, original obstacles, coverage and target requirements remain active. The final one-action build ranks verified physical choices by measured length."}
+NETWORK_SCHEMA["boundary_faces"]={
+    "shape":"inside_wall_face", "ifc_class":"IfcWall", "span":"source-measured length", "height":"source-measured height",
+    "at":"bottom midpoint on interior face; yaw sets local X along face","outward_side":"positive_local_y or negative_local_y",
+    "thickness":"if documented, positive thickness extruded OUTWARD; if unissued, set thickness_status:unspecified for a bounded actual IFC SurfaceModel. Never discard known solids or offset a measured face to hide a clash."}
+
+
+NETWORK_SCHEMA["equipment_coverage"]={"scene_field":"{source,ifc_classes,object_types?,max_row_offset}",
+    "meaning":"When the task serves rows of physical devices, identify their real IFC classes/types and the drawing-sourced perpendicular row assignment tolerance. The planner derives minimal additional header portions to cover the nominal row, occupied device widths, and device centres; the reopened geometry must satisfy all three."}
+NETWORK_SCHEMA["paired_corridors"]={"scene_field":"optional paired_corridors list of {services:[two distinct native service names],source,layout:vertical|horizontal,prefer_common_band?,alignment_tolerance?,max_center_spacing?,minimum_outer_gap?,minimum_shared_fraction?}",
+    "reading":"Use only dimensions or service-access requirements from source. Horizontal shared runs need a documented maximum lateral center spacing and a legal transition from the fixed inlet. Readback measures real outer envelopes and projected common straight lengths; this neither merges networks nor certifies bracket capacity."}
+
+
+NETWORK_SCHEMA["branched_topology"]={
+    "model input":"To compare source-grounded branch candidates, each service needing a branch supplies branch:{source,run_takeoff,branch_takeoff,min_straight,spine_stations?,edges?,junctions?,equipment_ports?}. Lengths are scene units; finite takeoffs and minimum straight fabrication lengths must have a basis. Edges optionally define explicit {start,end,section} with coordinates in world scene units; optional sections_mm and takeoffs_mm are named physical specifications.",
+    "search":"When no edges are supplied, enumerate parallel-row coverage groups, candidate spine stations and reach-based peripheral headers. Real 3-port takeoffs, bent tangencies, true source hookups, measured row/device coverage and finite physical envelopes must pass before selection. Supply/return circuits remain separate systems. A nearby run is not an equipment hookup."}
+
+
+def _inlet_bound_library(library, anchors):
+    import base64,json
+    packed=base64.b64encode(json.dumps(anchors,allow_nan=False).encode()).decode()
+    return library+('''
+import json as _ple_json, base64 as _ple_b64, time as _ple_time
+_ple_locked_inlets=_ple_json.loads(_ple_b64.b64decode(%r))
+_ple_search_original=plan_service_networks
+_ple_realize_original=realize_service_networks
+def _ple_tier_choices(scene):
+    bound=bind_inlet_anchors(scene,_ple_locked_inlets) if _ple_locked_inlets else scene
+    return tier_options(bound,_ple_locked_inlets)
+def plan_service_networks(scene,beam_width=6,max_seconds=50):
+    opts=_ple_tier_choices(scene)
+    if not opts:return {"status":"no_plan","detail":"No physically admissible assignment in the declared tier bands"}
+    start=_ple_time.monotonic();best=None;attempts=[]
+    for i,(name,variant) in enumerate(opts):
+        left=max(0.,max_seconds-(_ple_time.monotonic()-start))
+        if left<.2:break
+        result=_ple_search_original(variant,beam_width,left/(len(opts)-i))
+        attempts.append({"name":name,"status":result.get("status"),"detail":result.get("detail")})
+        if result.get("status")=="planned" and (best is None or result["total_length_mm"]<best["total_length_mm"]):best=result
+    return best or {"status":"no_plan","detail":"Bounded source-compatible tier search was unsuccessful","tier_attempts":attempts}
+def realize_service_networks(model,scene,beam_width=6,prepared_plan=None):
+    import ifcopenshell
+    if prepared_plan is not None:return _ple_realize_original(model,scene,beam_width,prepared_plan)
+    opts=_ple_tier_choices(scene)
+    best=None;attempts=[]
+    for name,design in opts:
+        out,report=(realize_branch_scene(model,design) if any(s.get("branch") for s in design["services"]) else _ple_realize_original(model,design,beam_width))
+        if report.get("status")=="applied" and _ple_locked_inlets:
+            check=audit_ifc_inlets(out,_ple_locked_inlets,wall_tolerance_mm=design.get("overlap_tolerance",0.)*{"mm":1.,"m":1000.}[design["unit"]])
+            if check["status"]!="passed":
+                report={"status":check["status"],"detail":check["summary"],"diagnostics":check["diagnostics"]}
+            else:report["frozen_inlet_audit"]=check["summary"]
+        attempts.append({"name":name,"status":report.get("status"),"detail":report.get("detail")})
+        if report.get("status")=="applied" and (best is None or report["total_length_mm"]<best[1]["total_length_mm"]):
+            report["band_assignment"]={s["name"]:s["selected_band"] for s in design["services"] if "selected_band" in s}
+            best=(out,report)
+    return best or (ifcopenshell.file.from_string(model.to_string()),{"status":"no_plan","detail":"No verified physical route","tier_attempts":attempts})
+''' % packed)
+
+
 def network_action(args,library):
+    if args.get("_trusted_inlets") is not None or "def tier_options(" in library:
+        library=_inlet_bound_library(library,args.get("_trusted_inlets"))
     import os,tempfile
     if args["action"]=="schema":return NETWORK_SCHEMA
     if args["action"]=="embed":
@@ -130,7 +198,11 @@ def network_action(args,library):
         revised,report=ns["realize_service_networks"](model,scene,beam)
         if report["status"]=="applied":
             with tempfile.TemporaryDirectory(dir=output.parent) as stage:
-                saved=Path(stage)/"verified.ifc";revised.write(str(saved));ifcopenshell.open(str(saved));os.link(saved,output)
+                saved=Path(stage)/"verified.ifc";revised.write(str(saved));ifcopenshell.open(str(saved))
+                if "validate_ifc_schema" in ns:
+                    schema=ns["validate_ifc_schema"](saved)
+                    if schema["status"]!="passed":return {"status":schema["status"],"schema_validation":schema,"detail":ns["schema_explanation"](schema)}
+                os.link(saved,output)
             report["output"]=str(output)
     else:
         if model is not None:scene=ns["_routing_background"](model,scene)

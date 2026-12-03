@@ -151,21 +151,19 @@ def _ga_axis(o, verts, scale, is_box):
 
 
 def _ga_group(o, mapping):
-    if o.is_a() in mapping:
-        return mapping[o.is_a()]
-    inherited = {name for cls, name in mapping.items() if o.is_a(cls)}
-    if len(inherited) == 1:
-        return inherited.pop()
-    if not o.is_a("IfcFlowSegment") and not o.is_a("IfcFlowFitting"):
-        return None
-    systems = {rel.RelatingGroup.Name for rel in getattr(o, "HasAssignments", [])
-               if rel.is_a("IfcRelAssignsToGroup") and rel.RelatingGroup.is_a("IfcSystem")
-               and rel.RelatingGroup.Name}
-    if len(systems) == 1:
-        return next(iter(systems))
+    flow=o.is_a("IfcFlowSegment") or o.is_a("IfcFlowFitting")
+    if flow:
+        systems={rel.RelatingGroup.Name for rel in getattr(o,"HasAssignments",()) or ()
+                 if rel.is_a("IfcRelAssignsToGroup") and rel.RelatingGroup.is_a("IfcSystem") and rel.RelatingGroup.Name}
+        if len(systems)==1:return next(iter(systems))
+        if len(systems)>1:raise ValueError("ambiguous native service membership for IFC entity #"+str(o.id()))
+    if o.is_a() in mapping:return mapping[o.is_a()]
+    inherited={name for cls,name in mapping.items() if o.is_a(cls)}
+    if len(inherited)==1:return inherited.pop()
+    if not flow:return None
     if o.is_a("IfcFlowFitting"):
-        family = o.is_a().replace("Fitting", "Segment")
-        return mapping.get(family, family)
+        family=o.is_a().replace("Fitting","Segment")
+        return mapping.get(family,family)
     return o.is_a()
 
 
@@ -248,6 +246,22 @@ def _ga_interval(row, lines, reach):
         cursor = max(cursor,hi)
     if cursor < end: gaps.append((cursor,end))
     return 1-sum(b-a for a,b in gaps)/(end-start), gaps
+
+
+def _ga_axis_tips(lines, tolerance):
+    """Degree-one vertices of the physical centreline graph, including all three tee ends."""
+    import numpy as np
+    if len(lines)==1:return list(lines[0])
+    if lines and all(np.linalg.norm(lines[i-1][1]-lines[i][0])<=tolerance for i in range(1,len(lines))):
+        return [lines[0][0],lines[-1][1]] if np.linalg.norm(lines[0][0]-lines[-1][1])>tolerance else []
+    nodes=[]
+    for a,b in lines:
+        if np.linalg.norm(b-a)<=tolerance:continue
+        for p in (a,b):
+            same=next((v for v in nodes if np.linalg.norm(v[0]-p)<=tolerance),None)
+            if same is None:nodes.append([p,1])
+            else:same[1]+=1
+    return [p for p,n in nodes if n==1]
 
 
 def _ga_distance(p, lines):
@@ -419,7 +433,8 @@ def _ga_run(model, spec):
                         continue
                     p=get_local_placement(place)[:3,3]*scale
                     in_bounds=not ((p<lo-tolerance-1e-6).any() or (p>hi+tolerance+1e-6).any())
-                    at_end=axes and min(np.linalg.norm(p-q) for q in (axes[0][0],axes[-1][1]))<=tolerance+1e-6
+                    tips=_ga_axis_tips(axes,max(eps,1e-6))
+                    at_end=tips and min(np.linalg.norm(p-q) for q in tips)<=tolerance+1e-6
                     if in_bounds and at_end:port_points[name].append(p)
                     elif spec.get("check_ports"):
                         coverage_problem(f"port #{port.id()} is off the physical product end on #{i}",not axes)
@@ -443,7 +458,7 @@ def _ga_run(model, spec):
             for i in services.get(name,()):
                 product,_,_,_,_,axis=items[i]
                 if axis and (product.is_a("IfcFlowSegment") or product.is_a("IfcFlowFitting")):
-                    points.extend([axis[0][0],axis[-1][1]])
+                    points.extend(_ga_axis_tips(axis,max(eps,1e-6)))
             if spec.get("require_entry_ports"):points=port_points[name]
             else:points+=port_points[name]
             near=min((np.linalg.norm(q[:len(p)]-p) for q in points),default=math.inf)

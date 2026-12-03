@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: ple-autonomous-delivery
+name: ple-express-delivery
 model_api: openai-compatible/deepseek-flash
 model_base_url: https://model.example.org/v1
 install: >-

@@ -20,6 +20,7 @@ def transaction(request, library, factory, checker, workspace, seconds):
     output=factory["safe_path"](root,generation["generator"],".py")
     if factory["safe_path"](root,declaration["path"],".py")!=output:
         raise ValueError("output path differs from the current task's declaration")
+    declaration["generates"].setdefault("ifc_schema","IFC4")
     default=declaration["generates"]["name"]
     if not isinstance(default,str) or not default.lower().endswith(".ifc") or Path(default).name!=default:
         raise ValueError("expected a declared IFC generator with a basename output")
@@ -37,6 +38,13 @@ def transaction(request, library, factory, checker, workspace, seconds):
             and isinstance(bg.get("catalog"),dict) and ("items" in bg or "rows" in bg)
             and isinstance(rt.get("services"),list) and rt["services"] and rt.get("rows")):
         return {"status":"incomplete_pair","detail":"Expected a source-referenced background and a full routing scene."}
+    policy=declaration["generates"].get("drawn_inlets")
+    locked=policy.get("anchors") if isinstance(policy,dict) else None
+    if policy and not locked:
+        return {"status":"needs_inlet_evidence","detail":"Freeze drawing-derived service inlets before planning"}
+    if locked:
+        from inlet_anchors import bind_inlet_anchors
+        rt=bind_inlet_anchors(rt,locked)
     started=time.monotonic()
     def check(path,limit):
         local={**declaration,"path":str(path)}
@@ -54,7 +62,7 @@ def transaction(request, library, factory, checker, workspace, seconds):
         left=seconds-(time.monotonic()-started)
         if left<10:return {"status":"unverified","detail":"Insufficient time for generation and a final check"}
         args={**generation,"background":bg,"routing":rt,"generator":str(staged),"default_ifc":default}
-        r=factory["generate_from_scenes"](args,library,root,max(1,left-min(25.,left*.25)))
+        r=factory["generate_from_scenes"](args,library,root,max(1,left-min(25.,left*.25)),frozen_inlets=locked)
         if r["status"]!="installed":return r
         left=seconds-(time.monotonic()-started)
         if left<2:return {"status":"unverified","detail":"Insufficient time for final acceptance"}
