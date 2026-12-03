@@ -42,7 +42,7 @@ class HarnessReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def pi(argv, active, *, stdin, on_line, env, **kwargs):
       self.assertIs(active, session)
-      calls.append((argv, stdin.decode()))
+      calls.append((argv, stdin.decode(), kwargs["stop_before_sec"], env.copy()))
       if declare and enabled and len(calls) == 1:
         pathlib.Path(env["PLE_CONTRACT_FILE"]).write_text(json.dumps(contract))
       await on_line(json.dumps({
@@ -80,6 +80,62 @@ class HarnessReviewTests(unittest.IsolatedAsyncioTestCase):
     self.assertEqual((len(calls), checks), (1, 1))
     self.assertIn("declare_deliverables", calls[0][0][-1])
     self.assertEqual(reply, "Workbook prepared.")
+    self.assertEqual(calls[0][2], harness.STOP_BEFORE_SEC)
+    for extension in ("study-tools.ts", "ifc-route-tools.ts", "inlet-rules.ts"):
+      self.assertNotIn(str(harness.HERE / extension), calls[0][0])
+
+  async def test_ifc_repairs_use_the_original_session_and_geometry_review(self):
+    brief = "Route a connected network and write `output/network.ifc` as IFC4."
+    failed = {"status": "failed", "checks": [{"path": "output/network.ifc",
+              "status": "failed", "geometry": {"diagnostics": ["A bend is disconnected"]}}]}
+    with (
+        patch.object(harness.inlet_gate, "prepare", new_callable=AsyncMock, return_value="") as inlet,
+        patch.object(harness.scene_recovery, "prepare", new_callable=AsyncMock, return_value="") as scenes,
+        patch.object(harness.scene_recovery, "recover", new_callable=AsyncMock, return_value=None) as recover,
+        patch.object(harness.study_shell_kit, "capture_sources", new_callable=AsyncMock) as sources,
+        patch.object(harness.study_review, "review_study", new_callable=AsyncMock) as study,
+    ):
+      calls, checks, _ = await self.run_scenario(
+          [failed, failed, {"status": "passed"}], instruction=brief, declare=False, left=3000)
+    self.assertEqual(checks, 3)
+    self.assertEqual([call[2] for call in calls], [600, harness.STOP_BEFORE_SEC, harness.STOP_BEFORE_SEC])
+    self.assertEqual(len({a[a.index("--session")+1] for a, *_ in calls}), 1)
+    for argv, _, _, env in calls:
+      self.assertIn(str(harness.HERE / "ifc-route-tools.ts"), argv)
+      self.assertIn(str(harness.HERE / "inlet-rules.ts"), argv)
+      self.assertNotIn(str(harness.HERE / "study-tools.ts"), argv)
+      self.assertIn("PLE_IFC_CHECKER", env)
+    inlet.assert_awaited_once()
+    scenes.assert_awaited_once()
+    self.assertGreaterEqual(recover.await_count, 1)
+    sources.assert_not_awaited()
+    study.assert_not_awaited()
+
+  async def test_cost_study_keeps_source_capture_and_financial_review(self):
+    brief = "Prepare a workbook with a quantity takeoff and write `output/bid.zip`."
+    with (
+        patch.object(harness.inlet_gate, "prepare", new_callable=AsyncMock) as inlet,
+        patch.object(harness.scene_recovery, "prepare", new_callable=AsyncMock) as scenes,
+        patch.object(harness.study_shell_kit, "capture_sources", new_callable=AsyncMock,
+                     return_value={"input/source.csv": "example"}) as sources,
+        patch.object(harness.study_shell_kit, "install", new_callable=AsyncMock,
+                     return_value="/tmp/tools") as install,
+        patch.object(harness.study_review, "review_study", new_callable=AsyncMock) as study,
+    ):
+      calls, checks, _ = await self.run_scenario(
+          [{"status": "passed"}], instruction=brief, declare=False, left=3500)
+    self.assertEqual(checks, 1)
+    argv, _, first_reserve, env = calls[0]
+    self.assertEqual(first_reserve, 700)
+    self.assertIn(str(harness.HERE / "study-tools.ts"), argv)
+    self.assertNotIn(str(harness.HERE / "ifc-route-tools.ts"), argv)
+    self.assertIn("PLE_STUDY_INPUT_HASHES", env)
+    for op in (sources, install, study):
+      op.assert_awaited_once()
+    self.assertEqual(study.await_args.kwargs["financial_record"].name, "cost-materialization.json")
+    self.assertEqual(study.await_args.kwargs["source_record"].name, "original-study-sources.json")
+    inlet.assert_not_awaited()
+    scenes.assert_not_awaited()
 
   async def test_repair_receives_the_mismatch_then_reopens_the_same_files(self):
     failed = {"status": "failed", "checks": [{"path": "output/estimate.xlsx",

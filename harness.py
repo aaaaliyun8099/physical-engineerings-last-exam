@@ -47,6 +47,9 @@ import taskbridge
 import study_review
 import study_shell_kit
 from delivery_contract import brief_workdir, from_brief, merge_files
+from routing_review import GUIDANCE, attach_rules, routing_rules
+import scene_recovery
+import inlet_gate
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
@@ -243,6 +246,20 @@ class Run:
       await self.on_event(event)
 
 
+def checker_source(*, geometry=False):
+  """Build a self-contained checker for execution in the task's filesystem."""
+  parts=["import sys,types"]
+  modules=[("ifc_schema_validation",(HERE/"ifc_schema_validation.py").read_text(encoding="utf-8"))]
+  if geometry:
+    from generate_from_scenes import inlet_runtime_source
+    modules.extend([("geometry_audit",(HERE/"geometry_audit.py").read_text(encoding="utf-8")),
+                    ("inlet_anchors",inlet_runtime_source(HERE))])
+  for name,code in modules:
+    parts.append(f"_module=types.ModuleType({name!r});sys.modules[{name!r}]=_module")
+    parts.append(f"exec(compile({code!r},{name+'.py'!r},'exec'),_module.__dict__)")
+  return "\n".join(parts)+"\n"+(HERE/"check_deliverables.py").read_text(encoding="utf-8")
+
+
 async def check_files(
     session: taskbridge.Session, contract: dict[str, Any]
 ) -> dict[str, Any]:
@@ -252,7 +269,9 @@ async def check_files(
   if timeout < 2:
     return {"status": "unverified", "reason": "time limit"}
   payload = json.dumps({**contract, "timeout_seconds": min(300, max(1, timeout - 5))})
-  checker = (HERE / "check_deliverables.py").read_text(encoding="utf-8")
+  geometry = any("routing" in item or "routing" in item.get("generates", {})
+                 for item in contract.get("files", []))
+  checker = checker_source(geometry=geometry)
   command = (
       f"cd {shlex.quote(session.workdir)} && printf '%s' {shlex.quote(payload)}"
       f" | python3 -I -c {shlex.quote(checker)} 2>/dev/null"
@@ -285,14 +304,17 @@ async def review_outputs(
     first_stop: str,
     repair: Callable[[str], Awaitable[str]],
 ) -> None:
-  """Reopen outputs and allow one bounded continuation in the same Pi session."""
+  """Reopen outputs and apply bounded repairs in the same Pi session."""
+  defaults = routing_rules(session.instruction)
+
   def requirements():
     try:
       declared = json.loads(contract_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
       declared = {}
     files = declared.get("files") if isinstance(declared, dict) else None
-    return merge_files(explicit, files if isinstance(files, list) else [], session.workdir)
+    merged = merge_files(explicit, files if isinstance(files, list) else [], session.workdir)
+    return attach_rules(merged, contract_path.parent, session.workdir, defaults)
 
   async def inspect(files):
     if files:
@@ -303,12 +325,35 @@ async def review_outputs(
     return {"status": "unverified", "reason": "no filesystem outputs identified"}
 
   files = requirements()
-  report = await inspect(files)
+  tried_scene = False
+  async def inspect_and_recover(outputs):
+    nonlocal tried_scene
+    result = await inspect(outputs)
+    if not tried_scene and defaults is not None and result.get("status") == "failed":
+      fallback = await scene_recovery.recover(session, contract_path.parent, outputs, result)
+      if fallback is not None:
+        state = fallback.get("status", "unverified")
+        tried_scene = state not in ("no_pair","incomplete_pair","needs_inlet_evidence")
+        await session.log(f"deterministic scene recovery: {state}")
+        if state == "installed":
+          result = await inspect(outputs)
+    return result
+  report = await inspect_and_recover(files)
   await session.log(f"deliverable review: initial {report['status']}; Pi ended {first_stop}")
-  left = session.time_left()
-  needs_work = report["status"] == "failed" or (first_stop != "stop" and report["status"] != "passed")
-  if needs_work and (left is None or left >= 20):
-    details = json.dumps(report.get("checks", []), ensure_ascii=False)[:12000]
+  geometry = any("routing" in file or "routing" in file.get("generates", {}) for file in files)
+  limit = 3 if geometry else 1
+  previous = None
+  for attempt in range(limit):
+    left = session.time_left()
+    needs_work = report["status"] == "failed" or (report["status"] != "passed" and (
+        first_stop != "stop" or any("geometry" in row for row in report.get("checks", []))))
+    if not needs_work or (left is not None and left < 20):
+      break
+    details = json.dumps(report.get("checks", []), ensure_ascii=False)[:14500]
+    if attempt >= 2 and previous == details:
+      await session.log("deliverable review: repeated identical geometry findings, ending repairs")
+      break
+    previous = details
     prompt = (
         "Continue the original task in its existing workspace and conversation. "
         f"Previous generation ended {first_stop}; observed deliverables: {details}. "
@@ -319,12 +364,22 @@ async def review_outputs(
         "Do not spend the next turn restating a plan, rereading the whole project or "
         "printing large source listings in chat. State explicitly what remains incomplete."
     )
+    if geometry:
+      prompt += (
+          " Use the reported object IDs, positions, clash depths and connectivity gaps "
+          "to locate a common geometric cause. Fix the generator, regenerate the model "
+          "and call audit_ifc_routes on the new file. Correct dimensions and placements "
+          "before optimizing routing or cost. Preserve equipment, requirements and service continuity."
+      )
     await session.log("deliverable review: corrective continuation started")
-    await repair(prompt)
-    if not files:
+    first_stop = await repair(prompt)
+    # The solver can register richer source-derived geometry rules during a
+    # corrective continuation. Reopen the same deliverables under those rules.
+    if not files or geometry:
       files = requirements()
-    report = await inspect(files)
-    await session.log(f"deliverable review: after one repair {report['status']}")
+    report = await inspect_and_recover(files)
+    marker = "one repair" if attempt == 0 else f"{attempt+1} repairs"
+    await session.log(f"deliverable review: after {marker} {report['status']}")
   status = report["status"]
   details = report.get("reason") or report.get("detail") or "; ".join(
       f"{row.get('path', '?')}: {row.get('detail', '')}"
@@ -406,6 +461,16 @@ async def solve(session: taskbridge.Session) -> str:
           await session.log("study calculations remain available through Pi tools")
       contract_path = agent_dir / "deliverables.json"
       explicit = from_brief(session.instruction) if review else []
+      geometry_defaults = routing_rules(session.instruction) if review else None
+      scene_guidance = ""
+      if geometry_defaults is not None:
+        inlet_note = await inlet_gate.prepare(session, agent_dir, HERE, env)
+        scene_guidance = inlet_note + await scene_recovery.prepare(session, agent_dir, HERE, env, explicit)
+        script = agent_dir / "ifc-review.py"
+        script.write_text(checker_source(geometry=True), encoding="utf-8")
+        env["PLE_IFC_CHECKER"] = str(script)
+        env["PLE_IFC_SOURCE_DIR"] = str(HERE)
+        env["PLE_IFC_BRIEF_RULES"] = json.dumps(geometry_defaults)
       initial = {}
       if review:
         snapshot = await check_files(session, {"operation": "snapshot", "files": explicit})
@@ -448,6 +513,9 @@ async def solve(session: taskbridge.Session) -> str:
                   " Each request uses the corresponding engineering tool's project data. You can also import"
                   f" the modules from your calculations with PYTHONPATH={toolbox}."
               )
+          if geometry_defaults is not None:
+            args.extend(["-e", str(HERE / "ifc-route-tools.ts"), "-e", str(HERE / "inlet-rules.ts")])
+            note += GUIDANCE + scene_guidance
           if first or not contract_path.exists():
             args.extend(["-e", str(HERE / "review-tools.ts")])
             note += REVIEW_NOTE
@@ -457,10 +525,15 @@ async def solve(session: taskbridge.Session) -> str:
               "a single overlong generation can discard the entire tool call."
           )
         args.extend(["--append-system-prompt", note])
+        stop_before = STOP_BEFORE_SEC
+        if first and geometry_defaults is not None:
+          stop_before = 600
+        elif first and study:
+          stop_before = min(900, max(STOP_BEFORE_SEC, int((session.time_left() or 0) / 5)))
         run = Run(session, model, defer_handoff=review)
         done = await taskbridge.run_process(
             args, session, env=env, cwd=str(work), on_line=run.on_line,
-            stdin=prompt.encode(), stop_before_sec=(min(900, max(STOP_BEFORE_SEC, int((session.time_left() or 0) / 5))) if study and first else STOP_BEFORE_SEC),
+            stdin=prompt.encode(), stop_before_sec=stop_before,
             log_prefix="pi: ",
         )
         if not run.replies and first:

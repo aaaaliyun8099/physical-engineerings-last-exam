@@ -142,7 +142,13 @@ def check_archive(path, spec):
         return f"opened {len(members)} ZIP members and checked CRCs"
 
 
-def check_ifc(path, counts, schema=None):
+class RoutingDiagnostic(Exception):
+    def __init__(self, report):
+        self.report = report
+        super().__init__(report["summary"])
+
+
+def check_ifc(path, counts, schema=None, routing=None, drawn_inlets=None):
     if not isinstance(counts, dict) or len(counts) > 128 or not all(
         isinstance(k, str) and k.startswith("Ifc") and len(k) <= 128
         and type(v) is int and v >= 0 for k, v in counts.items()
@@ -163,9 +169,45 @@ def check_ifc(path, counts, schema=None):
         raise Mismatch(f"IFC parser or class query failed: {exc}") from exc
     differences = [f"{k}: expected {n}, observed {observed[k]}" for k, n in counts.items()
                    if observed[k] != n]
-    if differences:
+    detail = f"opened {model.schema}; matching requested counts {observed!r}"
+    if routing is not None or schema is not None:
+        from ifc_schema_validation import validate_ifc_schema, schema_explanation
+        verdict = validate_ifc_schema(path)
+        if verdict["status"] == "failed":
+            raise Mismatch(schema_explanation(verdict))
+        if verdict["status"] != "passed":
+            raise Unverified(schema_explanation(verdict))
+        detail += "; " + schema_explanation(verdict)
+    if drawn_inlets is not None:
+        anchors = drawn_inlets.get("anchors") if isinstance(drawn_inlets, dict) else None
+        if not anchors:
+            raise RoutingDiagnostic({"status":"unverified","summary":"Independent drawing inlet anchors unavailable",
+                                     "diagnostics":["Declare each service inlet from the snapshotted project sources."]})
+        from inlet_anchors import audit_ifc_inlets
+        inlet_report = audit_ifc_inlets(model, anchors, wall_tolerance_mm=(routing or {}).get("overlap_tolerance_mm"))
+        if inlet_report["status"]!="passed":
+            raise RoutingDiagnostic({"status":inlet_report["status"],"summary":inlet_report["summary"],
+                                     "diagnostics":inlet_report["diagnostics"][:12]})
+        detail += "; " + inlet_report["summary"]
+    if routing is not None:
+        if not isinstance(routing, dict):
+            raise Unverified("routing requires a geometry rule object")
+        from geometry_audit import audit_routes
+        raw = audit_routes(model, routing)
+        if not isinstance(raw, dict) or raw.get("status") not in {"passed", "failed", "unverified"}:
+            raise Unverified("independent IFC geometry audit did not complete")
+        report = {"status": raw["status"], "summary": str(raw.get("summary", ""))[:1800],
+                  "diagnostics": [str(x)[:800] for x in raw.get("diagnostics", [])[:20]]}
+        if differences:
+            report["diagnostics"].extend(differences[:16])
+            report["status"] = "failed"
+            report["summary"] += "; class counts differ from declared requirements"
+        if report["status"] != "passed":
+            raise RoutingDiagnostic(report)
+        detail += "; " + report["summary"]
+    elif differences:
         raise Mismatch("; ".join(differences))
-    return f"opened {model.schema}; matching requested counts {observed!r}"
+    return detail
 
 
 def generate(script, request, workdir, deadline):
@@ -175,7 +217,7 @@ def generate(script, request, workdir, deadline):
     if (not isinstance(name, str) or not name or len(name) > 250 or
             name in {".", ".."} or "/" in name or "\\" in name or Path(name).is_absolute()):
         raise Unverified("generator output name must be a simple filename")
-    if set(request) - {"name", "sheets", "ifc_counts", "ifc_schema", "members", "workbooks"}:
+    if set(request) - {"name", "sheets", "ifc_counts", "ifc_schema", "members", "workbooks", "routing", "drawn_inlets"}:
         raise Unverified("unsupported generated-output check")
     with tempfile.TemporaryDirectory(prefix="deliverable-check-") as scratch:
         output = Path(scratch) / name
@@ -228,7 +270,7 @@ def inspect_file(path, spec, workdir, deadline):
     if ext in {".xlsx", ".xlsm"}:
         allowed.add("sheets")
     if ext == ".ifc":
-        allowed.update(("ifc_counts", "ifc_schema"))
+        allowed.update(("ifc_counts", "ifc_schema", "routing", "drawn_inlets"))
     if ext == ".py":
         allowed.add("generates")
     if set(spec) - allowed:
@@ -236,7 +278,7 @@ def inspect_file(path, spec, workdir, deadline):
     if ext in archives:
         return check_archive(path, spec)
     if ext == ".ifc":
-        return check_ifc(path, spec.get("ifc_counts", {}), spec.get("ifc_schema"))
+        return check_ifc(path, spec.get("ifc_counts", {}), spec.get("ifc_schema"), spec.get("routing"), spec.get("drawn_inlets"))
     if ext == ".py":
         if size > MAX_XML:
             raise Unverified("Python source exceeds inspection limit")
@@ -319,6 +361,10 @@ def check_contract(contract, workdir):
                 raise Mismatch("file is byte-for-byte unchanged from before the task; no new deliverable observed")
             detail = inspect_file(path, spec, workdir, deadline)
             status = "passed"
+        except RoutingDiagnostic as exc:
+            checks.append({"path": name, "status": exc.report["status"], "detail": exc.report["summary"],
+                           "geometry": exc.report})
+            continue
         except (Unverified, PermissionError, NotImplementedError) as exc:
             status, detail = "unverified", str(exc)
         except (Mismatch, OSError, ValueError, SyntaxError, EOFError, KeyError,
