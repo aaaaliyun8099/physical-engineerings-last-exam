@@ -280,7 +280,52 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(summary.call_args.args[0][-2:], ["--label", "unit-01"])
                 self.assertNotIn("time_band_range_cny", bill)
 
-    def exercise_sequence(self, status, expected, provider=app.ZHIPU):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "WSL/Linux coordinator")
+    def test_one_success_then_terminal_quota_or_permission_preserves_score_and_stops(
+        self,
+    ):
+        for reason, http_status, code in (
+            ("quota_exhausted", 429, "1113"),
+            ("permission", 403, "1220"),
+        ):
+            with self.subTest(reason=reason):
+                receipt = {
+                    "requests": 2,
+                    "confirmed": 1,
+                    "unconfirmed": 1,
+                    "errors": 1,
+                    "total_tokens": 12,
+                    "terminal_reason": reason,
+                    "last_finished": {
+                        "id": 2,
+                        "status": "http_error",
+                        "http_status": http_status,
+                        "provider_code": code,
+                        "ended_utc": "2026-12-03T12:00:00Z",
+                    },
+                }
+                self.exercise_sequence("provider_stopped", ["hall"], meter=receipt)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "WSL/Linux coordinator")
+    def test_429_followed_by_success_keeps_next_phase(self):
+        receipt = {
+            "requests": 2,
+            "confirmed": 1,
+            "unconfirmed": 1,
+            "errors": 1,
+            "total_tokens": 12,
+            "terminal_reason": None,
+            "last_finished": {
+                "id": 2,
+                "status": "confirmed",
+                "http_status": 200,
+                "provider_code": None,
+                "ended_utc": "2026-12-03T12:00:00Z",
+            },
+        }
+        self.exercise_sequence("complete", ["hall", "electrical"], meter=receipt)
+
+    def exercise_sequence(self, status, expected, provider=app.ZHIPU, meter=None):
         import fcntl
 
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -299,7 +344,8 @@ class LifecycleTests(unittest.TestCase):
                 "name: main\nmodel_api: " + app.ZHIPU.declaration + "\n"
             )
             (published / "ple_zhipu_proxy.py").write_text(
-                'import sys,json\nprint(json.dumps(dict(provider="zhipu",model="glm-5.4",label=sys.argv[-1],requests=0,confirmed=0,unconfirmed=0,errors=0,total_tokens=0,amount_cny=None)))\n'
+                'import sys,json\nr=dict(provider="zhipu",model="glm-5.4",label=sys.argv[-1],requests=0,confirmed=0,unconfirmed=0,errors=0,total_tokens=0,amount_cny=None,last_finished=None,terminal_reason=None)\n'
+                + f"r.update({meter or {}!r})\nprint(json.dumps(r))\n"
             )
             subprocess.run(["git", "-C", str(published), "add", "."], check=True)
             subprocess.run(
@@ -337,7 +383,7 @@ class LifecycleTests(unittest.TestCase):
                 "out=pathlib.Path(sys.argv[sys.argv.index('--out')+1]);assert os.environ['MODEL_API_KEY']\n"
                 "model=(pathlib.Path(sys.argv[1])/'submission.yaml').read_text().split('model_api: ')[1].splitlines()[0]\n"
                 f"assert sys.argv[sys.argv.index('--model-base-url')+1]=='http://localhost:{provider.port}/v1'\n"
-                f"m.fixture(out,mode,0 if mode=='hall' else .25,{{}} if mode=='hall' else {{'filesystem/task/output/submission.zip':b'simulated'}},measured={status == 'complete'},model_api=model,commit={commit!r})\n"
+                f"m.fixture(out,mode,{0.5 if status == 'provider_stopped' else 0} if mode=='hall' else .25,{{'app/files/task/output/solution.py':b'delivered'}} if mode=='hall' else {{'filesystem/task/output/submission.zip':b'simulated'}},measured={status != 'infrastructure_error'},model_api=model,commit={commit!r})\n"
             )
             (kit / "eval/run.py").write_text(simulator)
             ledger = mock.Mock()
@@ -383,12 +429,33 @@ class LifecycleTests(unittest.TestCase):
             )
             if status == "complete":
                 self.assertEqual(app.run("both", provider), 0)
+            elif status == "provider_stopped":
+                with self.assertRaisesRegex(
+                    app.ProviderStopped,
+                    f"HTTP {meter['last_finished']['http_status']}, provider code {meter['last_finished']['provider_code']}",
+                ):
+                    app.run("both", provider)
             else:
                 with self.assertRaises(app.RunError):
                     app.run("both", provider)
             (session,) = list((home / "ple-runs/fresh").iterdir())
             batch = app.read_json(session / "run.json")
             self.assertEqual(batch["status"], status)
+            if status == "provider_stopped":
+                self.assertEqual(
+                    batch["batch_stop"]["reason"], meter["terminal_reason"]
+                )
+                self.assertEqual(
+                    batch["batch_stop"]["last_finished"], meter["last_finished"]
+                )
+                phase = app.read_json(session / "hall/result.json")
+                self.assertEqual((phase["status"], phase["score"]), ("measured", 0.5))
+                self.assertEqual(
+                    (session / "hall/delivery/solution.py").read_bytes(), b"delivered"
+                )
+                self.assertFalse((session / "electrical").exists())
+            elif status == "complete":
+                self.assertNotIn("batch_stop", batch)
             self.assertEqual(batch["model_api"], provider.declaration)
             self.assertEqual(batch["source"]["commit"], commit)
             self.assertEqual(app.repository_commit(published), commit)

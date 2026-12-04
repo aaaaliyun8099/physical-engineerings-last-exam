@@ -1,7 +1,7 @@
 """Host-side Pi relay for the China GLM Coding Plan. Runtime uses only the Python standard library."""
 import argparse
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +19,50 @@ ANTHROPIC_BASE = "https://open.bigmodel.cn/api/anthropic"
 CHAT = "/api/coding/paas/v4/chat/completions"
 BODY_LIMIT = 64 << 20
 EVENT_LIMIT = 8 << 20
+
+# Public China API business codes. Never store or return upstream message text.
+# https://docs.bigmodel.cn/cn/api/api-code
+PROVIDER_CODES = frozenset("""1000 1001 1003 1005 1113 1200 1210 1211 1212 1213 1214 1215
+    1220 1221 1222 1230 1234 1261 1301 1302 1305 1308 1309 1310 1311 1313 1314 1315
+    1316 1317 1318 1319 1320 1321""".split())
+QUOTA_CODES = frozenset("1113 1308 1309 1310 1314 1316 1317 1318 1319 1320 1321".split())
+
+
+def terminal_reason(row):
+    if not row or row["status"] != "http_error":
+        return None
+    http, code = row["http_status"], row["provider_code"]
+    if http == 401:
+        return "authentication"
+    if http == 400 and code in ("1211", "1212"):
+        return "unsupported_model"
+    if (http == 403 and code in (None, "1220")) or (http == 429 and code in ("1311", "1315")):
+        return "permission"
+    if http == 402 or (http == 429 and code in QUOTA_CODES):
+        return "quota_exhausted"
+    return None
+
+
+def recent_finished(db, label, limit):
+    fields = ("id", "status", "http_status", "provider_code", "ended_utc")
+    query = "SELECT "+",".join(fields)+" FROM glm_requests WHERE ended_utc IS NOT NULL"
+    args = []
+    if label is not None:
+        query += " AND label=?"
+        args.append(label)
+    rows = []
+    for values in db.execute(query+" ORDER BY ended_utc DESC, id DESC LIMIT ?", (*args, limit)):
+        row = dict(zip(fields, values))
+        if row["provider_code"] not in PROVIDER_CODES:
+            row["provider_code"] = None
+        rows.append(row)
+    return rows
+
+
+class RepeatedDenial(Exception):
+    def __init__(self, row):
+        self.http_status = row["http_status"]
+        self.reason = terminal_reason(row)
 
 
 def check(condition):
@@ -165,10 +209,17 @@ class Ledger:
         if not valid_label(label):
             raise ValueError("invalid run label")
         with closing(sqlite3.connect(self.path,timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            recent = recent_finished(db, label, 2)
+            threshold = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+            if (len(recent) == 2 and recent[1]["ended_utc"] >= threshold and terminal_reason(recent[0])
+                    and terminal_reason(recent[0]) == terminal_reason(recent[1])):
+                raise RepeatedDenial(recent[0])
             return db.execute("INSERT INTO glm_requests(label,model,stream,started_utc,status) VALUES(?,?,?,?,?)",
                               (label,MODEL,stream,timestamp(),"pending")).lastrowid
 
     def finish(self,rid,status,http_status=None,usage=None,code=None):
+        code = code if code in PROVIDER_CODES else None
         with closing(sqlite3.connect(self.path,timeout=10)) as db, db:
             db.execute("""UPDATE glm_requests SET ended_utc=?,status=?,http_status=?,prompt_tokens=?,
                        completion_tokens=?,total_tokens=?,provider_code=? WHERE id=? AND status='pending'""",
@@ -183,6 +234,7 @@ class Ledger:
         if label is not None and not valid_label(label):
             raise ValueError("invalid run label")
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=10)) as db:
+            db.execute("BEGIN")
             sql="""SELECT count(*),coalesce(sum(status='confirmed'),0),
                    coalesce(sum(status IN ('http_error','transport_error','incomplete')),0),
                    coalesce(sum(prompt_tokens),0),coalesce(sum(completion_tokens),0),coalesce(sum(total_tokens),0)
@@ -191,9 +243,11 @@ class Ledger:
             observed=[v for (v,) in db.execute("SELECT DISTINCT observed_model FROM glm_requests WHERE observed_model IS NOT NULL"
                        +(" AND label=?" if label is not None else "")+" ORDER BY observed_model",
                        (() if label is None else (label,)))]
+            latest = next(iter(recent_finished(db, label, 1)), None)
         return {"provider":"zhipu","model":MODEL,"label":label,"requests":row[0],"confirmed":row[1],
                 "unconfirmed":row[0]-row[1],"errors":row[2],"prompt_tokens":row[3],
-                "completion_tokens":row[4],"total_tokens":row[5],"amount_cny":None,"upstream_models":observed}
+                "completion_tokens":row[4],"total_tokens":row[5],"amount_cny":None,"upstream_models":observed,
+                "last_finished":latest,"terminal_reason":terminal_reason(latest)}
 
 
 def events(response):
@@ -221,7 +275,7 @@ def finished(reply):
 def error_code(raw):
     if isinstance(raw,dict) and isinstance(raw.get("error"),dict):
         code=str(raw["error"].get("code",""))
-        if re.fullmatch(r"[0-9]{1,12}",code):
+        if code in PROVIDER_CODES:
             return code
     return None
 
@@ -279,6 +333,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject(400,"unsupported GLM chat request")
         try:
             rid=self.server.ledger.start(self.server.label.read_text().strip(),bool(data.get("stream")))
+        except RepeatedDenial as denied:
+            return self.reject(denied.http_status, "recent repeated coding-plan refusal: "+denied.reason)
         except (ValueError,OSError,sqlite3.Error):
             return self.reject(503,"usage ledger or run label unavailable")
         started=False

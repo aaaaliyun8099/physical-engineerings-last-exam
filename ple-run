@@ -40,6 +40,10 @@ class RunError(RuntimeError):
     pass
 
 
+class ProviderStopped(RunError):
+    """The current phase is over; the provider evidence rules out starting another."""
+
+
 class Provider(NamedTuple):
     name: str
     model: str
@@ -814,20 +818,32 @@ def stage(
         try:
             rec["accounting"] = usage(label)
             bill = rec["accounting"]
-            if (
-                provider == ZHIPU
-                and bill["requests"]
-                and not bill["confirmed"]
-                and bill["errors"] == bill["requests"]
-            ):
-                rec["status"] = "infrastructure_error"
-                rec.setdefault(
-                    "reason",
-                    "every Zhipu request ended in a provider, transport or stream error; see the subscription ledger",
-                )
+            if provider == ZHIPU:
+                reason = bill["terminal_reason"]
+                if (
+                    not reason
+                    and bill["requests"]
+                    and not bill["confirmed"]
+                    and bill["errors"] == bill["requests"]
+                ):
+                    reason = "all_requests_failed"
+                if reason:
+                    evidence = bill["last_finished"] or {}
+                    rec["batch_stop"] = {
+                        "kind": "provider",
+                        "provider": provider.name,
+                        "reason": reason,
+                        "http_status": evidence.get("http_status"),
+                        "provider_code": evidence.get("provider_code"),
+                        "last_finished": evidence,
+                    }
         except Exception as exc:
             rec["accounting_error"] = type(exc).__name__
-            rec["status"] = "infrastructure_error"
+            rec["batch_stop"] = {
+                "kind": "accounting",
+                "reason": "could not reconcile phase usage",
+                "error": type(exc).__name__,
+            }
         record(phase / "result.json", rec)
     return rec
 
@@ -947,14 +963,28 @@ def run(selection, provider=ZHIPU):
                             "  delivery " + result["primary_delivery"]["windows"],
                             flush=True,
                         )
+                    if stop := result.get("batch_stop"):
+                        runlog["batch_stop"] = {"phase": mode, **stop}
+                        if stop["kind"] == "provider":
+                            raise ProviderStopped(
+                                f"{mode} finished; stopping batch: Zhipu {stop['reason']}, "
+                                f"HTTP {stop['http_status']}, provider code {stop['provider_code']}"
+                            )
+                        raise RunError(
+                            f"{mode} finished; stopping batch: {stop['reason']}"
+                        )
                     if result["status"] != "measured":
                         raise RunError(result.get("reason", "stage accounting failed"))
                 runlog["status"] = "complete"
         except (Exception, KeyboardInterrupt) as exc:
             runlog.update(
-                status="interrupted"
-                if isinstance(exc, KeyboardInterrupt)
-                else "infrastructure_error",
+                status=(
+                    "interrupted"
+                    if isinstance(exc, KeyboardInterrupt)
+                    else "provider_stopped"
+                    if isinstance(exc, ProviderStopped)
+                    else "infrastructure_error"
+                ),
                 reason=str(exc) or type(exc).__name__,
             )
             raise

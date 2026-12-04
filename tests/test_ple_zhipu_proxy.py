@@ -110,9 +110,9 @@ class RelayTests(unittest.TestCase):
             self.assertIn(b"[DONE]",self.request(self.data())[1])
             self.answer=lambda n,q:stream(chunk({"content":"short"},"stop",usage=USAGE),done=False)
             self.assertNotIn(b"[DONE]",self.request(self.data())[1])
-            self.answer=lambda n,q:Reply(b'{"error":{"code":"1303","message":"SYNTHETIC-KEY"}}',403)
-            code,body=self.request(self.data());self.assertEqual(code,403);self.assertNotIn(b"SYNTHETIC-KEY",body)
-            self.assertIn(b"1303",body)
+            self.answer=lambda n,q:Reply(b'{"error":{"code":"1302","message":"SYNTHETIC-KEY"}}',429)
+            code,body=self.request(self.data());self.assertEqual(code,429);self.assertNotIn(b"SYNTHETIC-KEY",body)
+            self.assertIn(b"1302",body)
             self.answer=lambda n,q:stream(chunk({"content":"wrong model"},"stop",model="glm-4",usage=USAGE))
             self.assertNotIn(b"[DONE]",self.request(self.data())[1])
         restarted=proxy.Ledger(self.db); restarted.start("interrupted",True)
@@ -124,6 +124,46 @@ class RelayTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db:
             dump="\n".join(db.iterdump())
         for text in ("secret-fixture-prompt","SYNTHETIC-KEY","LOCAL-ONLY"):self.assertNotIn(text,dump)
+
+    def test_tail_recovers_and_repeated_quota_refusals_are_local_and_scoped(self):
+        self.assertIsNone(self.ledger.summary(self.db,"synthetic")["last_finished"])
+        with self.serve():
+            self.assertEqual(self.request(self.data())[0],200)
+            self.answer=lambda *_:Reply(b'{"error":{"code":"1302"}}',429)
+            self.assertEqual(self.request(self.data())[0],429)
+            tail=self.ledger.summary(self.db,"synthetic")
+            self.assertIsNone(tail["terminal_reason"])
+            self.assertEqual(tail["last_finished"]["provider_code"],"1302")
+            self.answer=lambda *_:Reply(b'{"error":{"code":"1311"}}',429)
+            self.request(self.data())
+            self.assertEqual(self.ledger.summary(self.db,"synthetic")["terminal_reason"],"permission")
+            self.answer=lambda *_:stream(chunk({"content":"ok"},"stop",usage=USAGE))
+            self.request(self.data())
+            tail=self.ledger.summary(self.db,"synthetic")
+            self.assertEqual(tail["last_finished"]["status"],"confirmed");self.assertIsNone(tail["terminal_reason"])
+            self.answer=lambda *_:Reply(b'{"error":{"code":"1310"}}',429)
+            self.request(self.data()); self.request(self.data())
+            count=len(self.calls)
+            self.assertEqual(self.request(self.data())[0],429)
+            self.assertEqual(len(self.calls),count)
+            self.ledger.start("other-label",False)
+            tail=self.ledger.summary(self.db,"synthetic")
+            self.assertEqual(tail["terminal_reason"],"quota_exhausted")
+            self.assertEqual(tail["last_finished"]["http_status"],429)
+            self.assertEqual(tail["last_finished"]["provider_code"],"1310")
+            self.assertEqual(tail["requests"],count)
+            self.label.write_text("new-run")
+            self.answer=lambda *_:stream(chunk({"content":"ok"},"stop",usage=USAGE))
+            self.assertEqual(self.request(self.data())[0],200)
+            self.assertEqual(len(self.calls),count+1)
+
+    def test_business_codes_are_allowlisted_and_bare_rate_limits_are_transient(self):
+        for status,code,expected in ((401,"1003","authentication"),(403,"1220","permission"),
+                                  (400,"1211","unsupported_model"),(429,"1316","quota_exhausted"),
+                                  (429,"1305",None),(429,None,None),(400,"1261",None)):
+            with self.subTest(code=code):
+                self.assertEqual(proxy.terminal_reason({"status":"http_error","http_status":status,"provider_code":code}),expected)
+        self.assertIsNone(proxy.error_code({"error":{"code":"123456789"}}))
 
     def test_non_stream_usage_and_missing_provider_identity(self):
         reply={"model":"glm-5.4-20261201","choices":[{"index":0,"finish_reason":"stop","message":{"content":"ok"}}],"usage":USAGE}
