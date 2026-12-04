@@ -13,7 +13,7 @@
 # limitations under the License.
 
 name: ple-engineering-main
-model_api: openai-compatible/deepseek-flash
+model_api: openai-compatible/glm-5.4
 model_base_url: https://model.example.org/v1
 install: >-
   python3 {src}/package_runtime.py {src}

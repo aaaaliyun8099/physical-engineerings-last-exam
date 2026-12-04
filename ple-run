@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""Run fresh official WSL development trials against the published local main."""
+
+import argparse
+import contextlib
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import NamedTuple
+from urllib.parse import urlsplit
+
+sys.dont_write_bytecode = True
+
+TASKS = {"hall": "data-hall-mep-routing", "electrical": "mv-conveyance-study"}
+DATA_REV = "9ca4de831267dd81750f958c6c6c58df6407104b"
+OPS = Path("/mnt/e/WSL/ple-runs/deepseek-round-01")
+RECOVERY = Path("/mnt/d/workspace/ple-recovery")
+OUTPUT_LIMIT = 32768
+KIT_BUILD = """
+import json, pathlib, runpy, sys
+from kit import spec
+entry = pathlib.Path(sys.argv[1])
+image, source = runpy.run_path("eval/run.py")["build_image"](entry, spec.load(entry), False)
+print("PLE_FRESH_BUILD " + json.dumps({"image": image, "commit": source.get("commit"), "tree": source["tree"], "model_api": source["model_api"], "dirty": source["dirty"]}))
+"""
+
+
+class RunError(RuntimeError):
+    pass
+
+
+class Provider(NamedTuple):
+    name: str
+    model: str
+    port: int
+
+    @property
+    def declaration(self):
+        return "openai-compatible/" + self.model
+
+    def relay_script(self, published):
+        return (
+            published / "ple_zhipu_proxy.py"
+            if self.name == "zhipu"
+            else OPS / "proxy.py"
+        )
+
+    def settings(self):
+        return Path("/mnt/c/Users/aaaal/.claude") / ("settings.json." + self.name)
+
+
+ZHIPU = Provider("zhipu", "glm-5.4", 18766)
+DEEPSEEK = Provider("deepseek", "deepseek-flash", 18765)
+PROVIDERS = {p.name: p for p in (ZHIPU, DEEPSEEK)}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def record(path, value):
+    atomic(
+        path,
+        (
+            json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        ).encode(),
+    )
+
+
+def atomic(path, data):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + "-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def read_json(path):
+    return json.loads(path.read_bytes())
+
+
+def output(args, **kwargs):
+    return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+def windows_path(path):
+    # Both the official WSL path and the Windows path are useful on disk loss.
+    if (
+        str(path).startswith("/mnt/")
+        and len(path.parts) >= 3
+        and len(path.parts[2]) == 1
+    ):
+        return path.parts[2].upper() + ":\\" + "\\".join(path.parts[3:])
+    distro = os.environ.get("WSL_DISTRO_NAME", "PLE-Ubuntu-Minimal")
+    return "\\\\wsl.localhost\\" + distro + str(path).replace("/", "\\")
+
+
+def locations(path):
+    return {"wsl": str(path), "windows": windows_path(path)}
+
+
+def repository_commit(entry):
+    git = ["git", "--no-optional-locks", "-C", str(entry)]
+    if output(git + ["branch", "--show-current"]) != "main":
+        raise RunError(f"{entry} is not on main")
+    if output(git + ["status", "--porcelain", "--untracked-files=normal"]):
+        raise RunError(f"{entry} has unpublished changes")
+    commit = output(git + ["rev-parse", "HEAD"])
+    tracking = subprocess.run(
+        git + ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
+        capture_output=True,
+        text=True,
+    )
+    if tracking.returncode not in (0, 1):
+        raise RunError("cannot verify the local origin/main reference")
+    if tracking.returncode == 0 and tracking.stdout.strip() != commit:
+        raise RunError("main differs from the locally published origin/main")
+    return commit
+
+
+def manifest_bytes(entry, provider):
+    manifest = (entry / "submission.yaml").read_bytes()
+    keys = re.findall(rb"(?m)^model_api:[ \t]*([^\s#]+)[ \t]*\r?$", manifest)
+    if keys != [provider.declaration.encode()]:
+        raise RunError(f"submission.yaml does not declare {provider.declaration}")
+    return manifest
+
+
+@contextlib.contextmanager
+def selected_entry(published, commit, provider, session):
+    original = manifest_bytes(published, ZHIPU)
+    if provider == ZHIPU:
+        yield published
+        return
+    # A separate Git root preserves the original HEAD in the kit provenance.
+    # Only the model line can differ. Keep the exact projected manifest with the receipts.
+    with tempfile.TemporaryDirectory(prefix="ple-provider-") as workspace:
+        entry = Path(workspace) / "entry"
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "-q",
+                "--local",
+                "--shared",
+                "--no-checkout",
+                str(published),
+                str(entry),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(entry), "checkout", "-q", "--detach", commit], check=True
+        )
+        if manifest_bytes(entry, ZHIPU) != original:
+            raise RunError("checked-out provider baseline differs from published main")
+        new, n = re.subn(
+            rb"(?m)^(model_api:[ \t]*)"
+            + re.escape(ZHIPU.declaration.encode())
+            + rb"(?=\r?$)",
+            lambda m: m[1] + provider.declaration.encode(),
+            original,
+        )
+        if n != 1:
+            raise RunError("model declaration could not be projected unambiguously")
+        (entry / "submission.yaml").write_bytes(new)
+        atomic(session / "selected-submission.yaml", new)
+        yield entry
+
+
+def validate_selected_source(published, entry, attestation, provider):
+    if repository_commit(published) != attestation["commit"]:
+        raise RunError("published main changed between stages")
+    manifest = manifest_bytes(entry, provider)
+    if hashlib.sha256(manifest).hexdigest() != attestation["manifest_sha256"]:
+        raise RunError("selected submission manifest changed")
+    if provider != ZHIPU:
+        head = output(["git", "-C", str(entry), "rev-parse", "HEAD"])
+        changed = subprocess.check_output(
+            [
+                "git",
+                "--no-optional-locks",
+                "-C",
+                str(entry),
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ]
+        )
+        if head != attestation["commit"] or changed != b" M submission.yaml\0":
+            raise RunError(
+                "provider checkout differs in more than its model declaration"
+            )
+
+
+def clean_env():
+    env = dict(os.environ)
+    for key in list(env):
+        if (
+            key.startswith(
+                (
+                    "MODEL_",
+                    "JUDGE_",
+                    "ANTHROPIC_",
+                    "OPENAI_",
+                    "GEMINI_",
+                    "DEEPSEEK_",
+                    "ZHIPU_",
+                    "BIGMODEL_",
+                    "ZAI_",
+                )
+            )
+            or key == "HF_TOKEN"
+        ):
+            env.pop(key)
+    env.update(
+        PYTHONUNBUFFERED="1",
+        PYTHONDONTWRITEBYTECODE="1",
+        PATH=str(Path.home() / ".local/bin") + os.pathsep + env.get("PATH", ""),
+    )
+    return env
+
+
+def attest(kit, entry, session, commit, provider):
+    log = session / "build.log"
+    with log.open("xb") as f:
+        ret = subprocess.run(
+            [str(kit / ".venv/bin/python"), "-B", "-c", KIT_BUILD, str(entry)],
+            cwd=kit,
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            env=clean_env(),
+        )
+    if ret.returncode:
+        raise RunError(f"official kit build failed; see {log}")
+    with log.open(errors="replace") as f:
+        matches = [
+            json.loads(line.split(" ", 1)[1])
+            for line in f
+            if line.startswith("PLE_FRESH_BUILD ")
+        ]
+    if (
+        len(matches) != 1
+        or matches[0].get("commit") != commit
+        or matches[0].get("model_api") != provider.declaration
+        or matches[0].get("dirty") is not (provider != ZHIPU)
+    ):
+        raise RunError("kit build provenance did not identify this main commit")
+    attestation = matches[0]
+    attestation["manifest_sha256"] = hashlib.sha256(
+        manifest_bytes(entry, provider)
+    ).hexdigest()
+    attestation["image_id"] = output(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", attestation["image"]]
+    )
+    return attestation
+
+
+def proxy_argv(provider, published, state, bridge):
+    args = [
+        sys.executable,
+        "-B",
+        "-u",
+        str(provider.relay_script(published)),
+        *(["serve"] if provider == ZHIPU else []),
+        "--bind",
+        bridge,
+        "--port",
+        str(provider.port),
+        "--token-file",
+        str(state / "downstream.token"),
+        "--label-file",
+        str(state / "label"),
+        "--ledger",
+        str(state / "ledger.sqlite3"),
+        "--settings-file",
+        str(provider.settings()),
+        "--max-output-tokens",
+        str(OUTPUT_LIMIT),
+    ]
+    if provider == ZHIPU and os.environ.get("PLE_ZHIPU_HTTPS_PROXY"):
+        route = os.environ["PLE_ZHIPU_HTTPS_PROXY"]
+        endpoint = urlsplit(route)
+        if (
+            endpoint.scheme != "http"
+            or not endpoint.hostname
+            or endpoint.port is None
+            or endpoint.username is not None
+            or endpoint.password is not None
+            or endpoint.path not in ("", "/")
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            raise RunError(
+                "PLE_ZHIPU_HTTPS_PROXY must be an HTTP host:port without credentials"
+            )
+        args.extend(["--https-proxy", route])
+    return args
+
+
+def relay_matches(args, bridge, port):
+    """Identify the actual owner of a pre-existing bridge listener without reading its environment."""
+    import socket
+
+    addr = socket.inet_aton(bridge)[::-1].hex().upper()
+    listeners = {
+        f[9]
+        for row in Path("/proc/net/tcp").read_text().splitlines()[1:]
+        if (f := row.split()) and f[1] == f"{addr}:{port:04X}" and f[3] == "0A"
+    }
+    if not listeners:
+        return False
+    script = args[3]
+    subcommand = args[4] == "serve"
+    expected = args[5:] if subcommand else args[4:]
+    sockets = {"socket:[" + i + "]" for i in listeners}
+    for pid in Path("/proc").iterdir():
+        if not pid.name.isdecimal():
+            continue
+        try:
+            if not any(os.readlink(fd) in sockets for fd in (pid / "fd").iterdir()):
+                continue
+            argv = os.fsdecode((pid / "cmdline").read_bytes()).split("\0")
+            if script not in argv:
+                continue
+            opts = argv[argv.index(script) + 1 :]
+            if subcommand:
+                if not opts or opts[0] != "serve":
+                    continue
+                opts = opts[1:]
+            if "--https-proxy" in opts and "--https-proxy" not in expected:
+                continue
+            if any(
+                k not in opts
+                or opts.index(k) + 1 >= len(opts)
+                or opts[opts.index(k) + 1] != val
+                for k, val in zip(expected[::2], expected[1::2])
+            ):
+                continue
+            return int(pid.name)
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    raise RunError(
+        f"an incompatible or unidentifiable relay already owns {bridge}:{port}"
+    )
+
+
+def models_ready(bridge, token, provider):
+    conn = http.client.HTTPConnection(bridge, provider.port, timeout=2)
+    try:
+        conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + token})
+        res = conn.getresponse()
+        if res.status != 200:
+            raise RunError("local model relay rejected the configured downstream token")
+        return [m.get("id") for m in json.loads(res.read(65536))["data"]] == [
+            provider.model
+        ]
+    finally:
+        conn.close()
+
+
+def stop_process(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+    except ProcessLookupError:
+        proc.wait()
+
+
+@contextlib.contextmanager
+def relay(provider, published, state, session, token):
+    bridge = output(
+        [
+            "docker",
+            "network",
+            "inspect",
+            "bridge",
+            "--format",
+            "{{(index .IPAM.Config 0).Gateway}}",
+        ]
+    )
+    args = proxy_argv(provider, published, state, bridge)
+    receipt = {
+        "provider": provider.name,
+        "model": provider.model,
+        "bridge": bridge,
+        "port": provider.port,
+    }
+    if relay_matches(args, bridge, provider.port):
+        if not models_ready(bridge, token, provider):
+            raise RunError("existing relay does not offer " + provider.model)
+        yield {**receipt, "owned": False}
+        return
+    with (session / "relay.log").open("xb") as log:
+        proc = subprocess.Popen(
+            args,
+            cwd=provider.relay_script(published).parent,
+            env=clean_env(),
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and proc.poll() is None:
+                try:
+                    if relay_matches(
+                        args, bridge, provider.port
+                    ) == proc.pid and models_ready(bridge, token, provider):
+                        break
+                except (OSError, http.client.HTTPException):
+                    pass
+                time.sleep(0.25)
+            else:
+                raise RunError(f"relay did not start; see {session / 'relay.log'}")
+            yield {**receipt, "owned": True, "pid": proc.pid}
+        finally:
+            stop_process(proc)
+
+
+def accounting(ledger, label, operating_cost):
+    history = [r for r in ledger["attempt_history"] if r["label"] == label]
+    settled = [r for r in history if r["settled_ns"] is not None]
+    exact = [operating_cost(r) for r in history]
+    lower = sum(
+        c
+        if c is not None
+        else (r["settled_low_nanoyuan"] if r["settled_ns"] is not None else 0)
+        for r, c in zip(history, exact)
+    )
+    upper = sum(
+        c
+        if c is not None
+        else (
+            r["reserved_nanoyuan"]
+            if r["settled_ns"] is None
+            else r["settled_peak_nanoyuan"]
+        )
+        for r, c in zip(history, exact)
+    )
+    return {
+        "currency": "CNY",
+        "basis": "local per-attempt ledger; estimated, not invoiced",
+        "requests": len(history),
+        "settled": len(settled),
+        "unsettled": len(history) - len(settled),
+        "prompt_tokens": sum(r["prompt_tokens"] for r in settled),
+        "completion_tokens": sum(r["completion_tokens"] for r in settled),
+        "cached_prompt_tokens": sum(r["cached_tokens"] for r in settled)
+        if all(r["cached_tokens"] is not None for r in settled)
+        else None,
+        "same_rate_peak_confirmed_cny": sum(r["settled_peak_nanoyuan"] for r in settled)
+        / 1e9,
+        "time_band_estimate_cny": sum(exact) / 1e9
+        if all(v is not None for v in exact)
+        else None,
+        "time_band_range_cny": [lower / 1e9, upper / 1e9],
+    }
+
+
+def provider_state(home, published, provider):
+    if provider == DEEPSEEK:
+        state = home / "ple-runs/deepseek-round-01/private"
+        sys.path.insert(0, str(OPS))
+        from budget import BudgetLedger
+        from efficiency import operating_cost
+
+        ledger = state / "ledger.sqlite3"
+        if not ledger.is_file() or BudgetLedger.read_summary(ledger)["frozen"]:
+            raise RunError("DeepSeek budget ledger is unavailable or frozen")
+
+        def usage(label):
+            return {
+                "provider": provider.name,
+                "model": provider.model,
+                **accounting(
+                    BudgetLedger.read_summary(ledger, include_attempts=True),
+                    label,
+                    operating_cost,
+                ),
+            }
+    else:
+        state = home / "ple-runs/zhipu/private"
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if state.stat().st_mode & 0o077:
+            raise RunError("Zhipu private state directory must be mode 0700")
+        for filename, make in (
+            ("downstream.token", lambda: secrets.token_urlsafe(36)),
+            ("label", lambda: "idle"),
+        ):
+            target = state / filename
+            if not target.exists():
+                atomic(target, (make() + "\n").encode())
+        if (state / "downstream.token").stat().st_mode & 0o077:
+            raise RunError("Zhipu private token must be mode 0600")
+
+        def usage(label):
+            result = json.loads(
+                output(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(provider.relay_script(published)),
+                        "summary",
+                        "--ledger",
+                        str(state / "ledger.sqlite3"),
+                        "--label",
+                        label,
+                    ],
+                    env=clean_env(),
+                )
+            )
+            if (
+                result.get("model") != provider.model
+                or result.get("provider") != provider.name
+                or result.get("label") != label
+            ):
+                raise RunError(
+                    "Zhipu ledger summary does not identify this provider, model and phase"
+                )
+            if result["amount_cny"] is not None:
+                raise RunError("unexpected charge for a subscription-quota ledger")
+            return {
+                **result,
+                "provider": provider.name,
+                "model": provider.model,
+                "basis": "subscription quota; no monetary estimate",
+            }
+
+    return state, usage
+
+
+def contained(base, relative):
+    if not isinstance(relative, str) or not relative or "\\" in relative:
+        raise RunError("invalid path in official manifest")
+    p = PurePosixPath(relative)
+    if p.is_absolute() or any(part in ("", ".", "..") for part in relative.split("/")):
+        raise RunError("unsafe relative path in official manifest")
+    path = (base / relative).resolve()
+    if not path.is_relative_to(base.resolve()):
+        raise RunError("official file path escapes its root")
+    return path
+
+
+def verify_blob(src, expected, dest=None):
+    size = src.stat().st_size
+    blob = hashlib.sha1(f"blob {size}\0".encode())
+    sha = hashlib.sha256()
+    with contextlib.ExitStack() as stack:
+        writer = None
+        if dest is not None:
+            handle = stack.enter_context(
+                tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
+            )
+            tmp = Path(handle.name)
+            stack.callback(tmp.unlink, missing_ok=True)
+            writer = handle
+        with src.open("rb") as f:
+            while data := f.read(1 << 20):
+                blob.update(data)
+                sha.update(data)
+                if writer is not None:
+                    writer.write(data)
+        if blob.hexdigest() != expected:
+            raise RunError(
+                f"exported content does not match the official manifest: {src}"
+            )
+        if writer is not None:
+            writer.flush()
+            os.fsync(writer.fileno())
+            writer.close()
+            os.replace(tmp, dest)
+    return {"bytes": size, "sha256": sha.hexdigest(), "git_blob_sha1": expected}
+
+
+def score_value(value):
+    if (
+        type(value) not in (float, int)
+        or not math.isfinite(value)
+        or not 0 <= value <= 1
+    ):
+        raise RunError("invalid verifier reward")
+    return value
+
+
+def verify_result(official, phase, mode, attestation):
+    task = TASKS[mode]
+    result = read_json(official / "results.json")
+    rows = result["tasks"]
+    if len(rows) != 1 or rows[0]["id"] != task:
+        raise RunError("official results do not identify the requested single task")
+    row = rows[0]
+    if not result.get("complete") or row.get("measured") is not True:
+        raise RunError(
+            f"unmeasured trial ({row.get('kind')}); see {official / 'results.json'}"
+        )
+    trial = contained(official, row["trial"])
+    verifier = trial / "verifier"
+    reward_path = verifier / (
+        "paper_score.json" if mode == "electrical" else "reward.json"
+    )
+    score = score_value(read_json(reward_path)["reward"])
+    manifest = read_json(official / "artifacts/manifest.json")
+    harness = manifest["harness"]
+    detail = manifest["tasks"][task]
+    if (
+        harness["commit"] != attestation["commit"]
+        or harness.get("dirty") is not attestation["dirty"]
+        or result.get("model") != attestation["model_api"]
+        or harness.get("model_api") != attestation["model_api"]
+        or harness["tree"] != attestation["tree"]
+        or detail.get("tree") != harness["tree"]
+        or detail["trial"] != trial.name
+        or abs(score - score_value(row["reward"])) > 0.00000051
+        or abs(score - score_value(detail["reward"])) > 0.00000051
+    ):
+        raise RunError("official score, trial or published source provenance disagree")
+    job = official / PurePosixPath(row["trial"]).parts[0] / "job.yaml"
+    if not re.search(
+        r'^\s*image:\s*[\'"]?' + re.escape(attestation["image"]) + r'[\'"]?\s*$',
+        job.read_text(),
+        re.M,
+    ):
+        raise RunError("official Harbor job used a different serve image")
+    metrics = read_json(verifier / "metrics.json")
+    if not isinstance(metrics, dict):
+        raise RunError("official metrics are unavailable")
+    files = detail["files"]
+    if not isinstance(files, dict):
+        raise RunError("invalid official deliverable file list")
+    delivery = phase / "delivery"
+    delivery.mkdir(exist_ok=True)
+    primary = "solution.py" if mode == "hall" else "submission.zip"
+    wanted = (
+        {primary, "model.ifc", "reconciliation.json"} if mode == "hall" else {primary}
+    )
+    records = {}
+    for rel, expected in files.items():
+        src = contained(official / "artifacts" / task / "files", rel)
+        dst = None
+        if src.parent.name == "output" and src.name in wanted:
+            dst = delivery / src.name
+            if dst.exists():
+                raise RunError("ambiguous exported deliverable name " + src.name)
+        facts = verify_blob(src, expected, dst)
+        if dst:
+            facts["delivery"] = locations(dst)
+        records[rel] = facts
+    if score > 0 and not (delivery / primary).is_file():
+        raise RunError("positive score lacks its expected exported deliverable")
+    return {
+        "status": "measured",
+        "score": score,
+        "model_api": result["model"],
+        "task_kind": row["kind"],
+        "agent_seconds": row.get("seconds"),
+        "verifier_reason": metrics.get("exec_status"),
+        "reward_record": locations(reward_path),
+        "official_manifest": locations(official / "artifacts/manifest.json"),
+        "manifest_files": records,
+        "skipped": detail.get("skipped", []),
+        "primary_delivery": locations(delivery / primary)
+        if (delivery / primary).exists()
+        else None,
+    }
+
+
+def stage(
+    mode,
+    session,
+    published,
+    entry,
+    kit,
+    tasks,
+    state,
+    attestation,
+    provider,
+    usage,
+    token,
+    checkpoint,
+):
+    phase = session / mode
+    phase.mkdir()
+    official = phase / "official"
+    backup = RECOVERY / session.name / mode
+    label = session.name + "-" + mode
+    task = TASKS[mode]
+    args = [
+        str(kit / ".venv/bin/python"),
+        "-B",
+        "eval/run.py",
+        str(entry),
+        "--model-base-url",
+        f"http://localhost:{provider.port}/v1",
+        "--tasks-dir",
+        str(tasks),
+        "--tasks",
+        task,
+        "--trials",
+        "1",
+        "--attempts",
+        "1",
+        "--no-export",
+        "--out",
+        str(official),
+    ]
+    launch = {
+        "label": label,
+        "task": task,
+        "start": now(),
+        "start_unix": time.time(),
+        "args": args,
+        "source": attestation,
+        "provider": provider.name,
+        "model_api": provider.declaration,
+        "official": locations(official),
+        "rescue": locations(backup),
+    }
+    rec = {
+        "status": "infrastructure_error",
+        "task": task,
+        "label": label,
+        "provider": provider.name,
+        "model_api": provider.declaration,
+        "start": launch["start"],
+    }
+
+    def capture():
+        if checkpoint is not None:
+            try:
+                checkpoint(official, task, backup)
+            except Exception as exc:
+                print(
+                    f"checkpoint unavailable for {mode}: {type(exc).__name__}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    try:
+        validate_selected_source(published, entry, attestation, provider)
+        inspect_command = [
+            "docker",
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            attestation["image"],
+        ]
+        if output(inspect_command) != attestation["image_id"]:
+            raise RunError("serve image ID changed before the stage")
+        atomic(state / "label", (label + "\n").encode())
+        record(phase / "launch.json", launch)
+        env = clean_env()
+        env["MODEL_API_KEY"] = token
+        print(
+            f"{mode} started {launch['start']}  {windows_path(phase / 'console.log')}",
+            flush=True,
+        )
+        with (phase / "console.log").open("xb") as log:
+            proc = subprocess.Popen(
+                args,
+                cwd=kit,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                launch.update(pid=proc.pid)
+                record(phase / "launch.json", launch)
+                while True:
+                    try:
+                        rc = proc.wait(timeout=60)
+                        break
+                    except subprocess.TimeoutExpired:
+                        capture()
+                rec["exit_code"] = rc
+            finally:
+                stop_process(proc)
+                capture()
+        if rc:
+            raise RunError(f"official runner exited {rc}; see {phase / 'console.log'}")
+        if output(inspect_command) != attestation["image_id"]:
+            raise RunError("serve image tag changed while the task was running")
+        rec.update(verify_result(official, phase, mode, attestation))
+    except (Exception, KeyboardInterrupt) as exc:
+        rec["reason"] = str(exc) or type(exc).__name__
+    finally:
+        rec["finish"] = now()
+        try:
+            rec["accounting"] = usage(label)
+            bill = rec["accounting"]
+            if (
+                provider == ZHIPU
+                and bill["requests"]
+                and not bill["confirmed"]
+                and bill["errors"] == bill["requests"]
+            ):
+                rec["status"] = "infrastructure_error"
+                rec.setdefault(
+                    "reason",
+                    "every Zhipu request ended in a provider, transport or stream error; see the subscription ledger",
+                )
+        except Exception as exc:
+            rec["accounting_error"] = type(exc).__name__
+            rec["status"] = "infrastructure_error"
+        record(phase / "result.json", rec)
+    return rec
+
+
+def run(selection, provider=ZHIPU):
+    import fcntl
+
+    home = Path.home()
+    published = home / "src/physical-engineerings-last-exam"
+    kit = home / "src/ple-tools"
+    tasks = home / ".cache/ple-pilots" / DATA_REV / "tasks"
+    coord_dir = home / "ple-runs/deepseek-round-01/private"
+    coord_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    modes = list(TASKS) if selection == "both" else [selection]
+    with (
+        (coord_dir / "coord.lock").open("a+") as lock,
+        contextlib.ExitStack() as resources,
+    ):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RunError("another trial owns coord.lock") from exc
+        session = (
+            home
+            / "ple-runs/fresh"
+            / (
+                datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                + "-"
+                + secrets.token_hex(4)
+            )
+        )
+        session.mkdir(mode=0o700, parents=True)
+        runlog = {
+            "status": "starting",
+            "selected": modes,
+            "provider": provider.name,
+            "model_api": provider.declaration,
+            "started": now(),
+            "directory": locations(session),
+            "stages": [],
+        }
+        record(session / "run.json", runlog)
+        print(f"Batch {session}\nWindows {windows_path(session)}", flush=True)
+        previous = None
+        try:
+            commit = repository_commit(published)
+            entry = resources.enter_context(
+                selected_entry(published, commit, provider, session)
+            )
+            for mode in modes:
+                if not (tasks / TASKS[mode] / "task.toml").is_file():
+                    raise RunError("task dataset missing: " + str(tasks / TASKS[mode]))
+            sys.path.insert(0, str(published))
+            try:
+                from ple_checkpoint import capture as checkpoint
+            except ImportError:
+                checkpoint = None
+            state, usage = provider_state(home, published, provider)
+            token = (state / "downstream.token").read_text().strip()
+            if not token:
+                raise RunError("missing private downstream token")
+            previous = (state / "label").read_bytes()
+            attestation = attest(kit, entry, session, commit, provider)
+            runlog.update(
+                source=attestation,
+                published_source=locations(published),
+                dataset_revision=DATA_REV,
+            )
+            with relay(provider, published, state, session, token) as connection:
+                runlog.update(status="running", relay=connection)
+                record(session / "run.json", runlog)
+                for mode in modes:
+                    result = stage(
+                        mode,
+                        session,
+                        published,
+                        entry,
+                        kit,
+                        tasks,
+                        state,
+                        attestation,
+                        provider,
+                        usage,
+                        token,
+                        checkpoint,
+                    )
+                    runlog["stages"].append(
+                        {
+                            "mode": mode,
+                            "status": result["status"],
+                            "score": result.get("score"),
+                            "result": locations(session / mode / "result.json"),
+                        }
+                    )
+                    record(session / "run.json", runlog)
+                    print(
+                        f"{mode}: {result['status']}; score={result.get('score')}; {windows_path(session / mode / 'result.json')}",
+                        flush=True,
+                    )
+                    if "accounting" in result:
+                        a = result["accounting"]
+                        if provider == ZHIPU:
+                            print(
+                                f"  Zhipu subscription: {a['requests']} requests, {a['confirmed']} confirmed, "
+                                f"{a['unconfirmed']} unconfirmed; {a['total_tokens']} confirmed tokens; CNY unavailable",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"  DeepSeek requests {a['requests']} ({a['unsettled']} unsettled); "
+                                f"estimated CNY range {a['time_band_range_cny']}; "
+                                f"confirmed at peak rate {a['same_rate_peak_confirmed_cny']:.6f}",
+                                flush=True,
+                            )
+                    if result.get("primary_delivery"):
+                        print(
+                            "  delivery " + result["primary_delivery"]["windows"],
+                            flush=True,
+                        )
+                    if result["status"] != "measured":
+                        raise RunError(result.get("reason", "stage accounting failed"))
+                runlog["status"] = "complete"
+        except (Exception, KeyboardInterrupt) as exc:
+            runlog.update(
+                status="interrupted"
+                if isinstance(exc, KeyboardInterrupt)
+                else "infrastructure_error",
+                reason=str(exc) or type(exc).__name__,
+            )
+            raise
+        finally:
+            try:
+                if previous is not None and (state / "label").read_text().strip() in {
+                    session.name + "-" + m for m in modes
+                }:
+                    atomic(state / "label", previous)
+            finally:
+                runlog["finished"] = now()
+                record(session / "run.json", runlog)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "selection",
+        choices=("hall", "electrical", "both"),
+        help="both runs Hall before electrical",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=tuple(PROVIDERS),
+        default="zhipu",
+        help="paid upstream (default: zhipu / glm-5.4)",
+    )
+    args = parser.parse_args()
+    os.umask(0o077)
+
+    def interrupted(signum, _frame):
+        raise KeyboardInterrupt(f"received signal {signum}")
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    try:
+        return run(args.selection, PROVIDERS[args.provider])
+    except KeyboardInterrupt:
+        print("Run interrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"ple-run: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

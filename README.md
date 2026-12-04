@@ -1,10 +1,12 @@
 # PLE deliverable review
 
-This competition entry extends the official Pi starter. It records the initial contents of explicitly requested output files, reminds the agent to save work after a series of inspection-only actions, and reopens its deliverables before completion. An unchanged starter file, failed generator or truncated handoff can trigger one repair in the same session. The declared competition model is `google-cloud/claude-opus-5-5`.
+This entry extends the official Pi starter with Hall A IFC routing and medium-voltage electrical estimating tools. It records the initial output state, checks the agent's actual deliverables and can request repairs within the same session. The default local development model is Zhipu GLM‑5.4.
 
 ## Use it
 
-Use the [evaluation instructions](docs/evaluation.md) to run the two pilots with and without verification. Set `PLE_VERIFY_DELIVERABLES` to `0` in the control configuration and `1` in the candidate. Keep credentials and the gated dataset outside this repository.
+In the configured WSL2 environment, run `~/ple-run both` as user `ple` to solve and officially grade both tasks in sequence. Choose `~/ple-run hall` or `~/ple-run electrical` for a single task. Add `--provider deepseek` to opt into DeepSeek. Results include the provider, official score, token usage and exported deliverable. The historical A/B commands are in the [evaluation notes](docs/evaluation.md).
+
+See the [Hall guide](docs/hall-a-wsl2-evaluation.md), [electrical guide](docs/mv-study-wsl2-evaluation.md) and [WSL2 login guide](docs/wsl2-start-stop-restart.md). Keep the private provider profiles and original task data outside Git. The official hosted competition uses its own supported model list.
 
 The current `artifacts/` contains the official starter run. The [writeup draft](docs/writeup.md) identifies those results separately. Export a fresh candidate run and pass the official kit checks before submitting a commit on Kaggle.
 

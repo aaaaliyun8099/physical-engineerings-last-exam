@@ -26,8 +26,9 @@ The model is configured from the environment variables set by the evaluator in
 `models.json` for each task. Claude and Gemini models use their native APIs
 under Pi's built-in provider names (`anthropic` and `google`) so Pi's catalog
 supplies their limits, thinking support, and image input capabilities. Any other
-model uses the OpenAI-compatible `MODEL_BASE_URL` and `MODEL_API_KEY` under a
-custom `model` provider with `UNKNOWN_MODEL` limits.
+model uses the OpenAI-compatible `MODEL_BASE_URL` and `MODEL_API_KEY`.
+Known relay models have explicit capabilities because Pi cannot infer them
+from the relay's hostname.
 """
 
 from __future__ import annotations
@@ -70,6 +71,27 @@ COMPAT = {
 }
 # A model pi's catalog does not know gets these limits; tune them for yours.
 UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
+RELAY_MODELS = {
+    "deepseek-flash": {**UNKNOWN_MODEL, "input": ["text", "image"], "maxTokens": 32768},
+    "glm-5.4": {
+        "input": ["text", "image"],
+        "reasoning": True,
+        # The harness uses a 512K window. Z.ai documents up to 1M context and
+        # 128K output for this model (https://docs.z.ai/guides/llm/glm-5.4).
+        "contextWindow": 512000,
+        "maxTokens": 128000,
+        "thinkingLevelMap": {"max": "max"},
+        "compat": {
+            "thinkingFormat": "zai",
+            "zaiToolStream": True,
+            "supportsReasoningEffort": True,
+            "requiresReasoningContentOnAssistantMessages": True,
+            "supportsDeveloperRole": False,
+            "supportsStore": False,
+            "maxTokensField": "max_tokens",
+        },
+    },
+}
 NOTE = (
     "You are working on an engineering task. Your tools act on the task's Linux"
     " container, whose working directory is {workdir}; it has no internet"
@@ -95,14 +117,15 @@ def provider() -> tuple[str, dict[str, Any]]:
   Returns:
     A tuple of `(provider_name, provider_config)`.
   """
-  if os.environ.get("ANTHROPIC_BASE_URL"):
+  native = os.environ.get("MODEL_NAME") not in RELAY_MODELS
+  if native and os.environ.get("ANTHROPIC_BASE_URL"):
     return "anthropic", {
         "baseUrl": os.environ["ANTHROPIC_BASE_URL"],
         "api": "anthropic-messages",
         "apiKey": "$ANTHROPIC_API_KEY",
         "compat": COMPAT,
     }
-  if os.environ.get("GOOGLE_GEMINI_BASE_URL"):
+  if native and os.environ.get("GOOGLE_GEMINI_BASE_URL"):
     return "google", {
         "baseUrl": os.environ["GOOGLE_GEMINI_BASE_URL"] + "/v1beta",
         "api": "google-generative-ai",
@@ -163,13 +186,12 @@ def configure(
   model = os.environ["MODEL_NAME"]
   name, config = provider()
   models = agent_dir / "models.json"
-  # `pi --list-models` reads the provider here
-  models.write_text(json.dumps({"providers": {name: config}}))
-  if not in_catalog(name, model, env):
-    capabilities = UNKNOWN_MODEL
-    if name == "model" and model == "deepseek-flash":
-      capabilities = {**UNKNOWN_MODEL, "input": ["text", "image"], "maxTokens": 32768}
+  if name == "model" and model in RELAY_MODELS:
+    capabilities = RELAY_MODELS[model]
     config["models"] = [{"id": model, "name": model, **capabilities}]
+  models.write_text(json.dumps({"providers": {name: config}}))
+  if "models" not in config and not in_catalog(name, model, env):
+    config["models"] = [{"id": model, "name": model, **UNKNOWN_MODEL}]
     models.write_text(json.dumps({"providers": {name: config}}))
   settings = {
       "defaultProjectTrust": "never",
