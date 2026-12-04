@@ -11,7 +11,12 @@ from pathlib import Path
 import re
 import sqlite3
 import ssl
+import sys
 from urllib.parse import urlsplit
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from model_policy import RELAY_OUTPUT_TOKENS
 
 MODEL = "glm-5.4"
 HOST = "open.bigmodel.cn"
@@ -406,7 +411,7 @@ def main():
     serve.add_argument("--bind",default="127.0.0.1");serve.add_argument("--port",type=int,default=18766)
     for name in ("token-file","label-file","ledger","settings-file"):
         serve.add_argument("--"+name,type=Path,required=True)
-    serve.add_argument("--max-output-tokens",type=int,default=32768);serve.add_argument("--https-proxy")
+    serve.add_argument("--max-output-tokens",type=int,default=RELAY_OUTPUT_TOKENS);serve.add_argument("--https-proxy")
     args=parser.parse_args()
     if args.command=="summary":
         print(json.dumps(Ledger.summary(args.ledger,args.label))); return

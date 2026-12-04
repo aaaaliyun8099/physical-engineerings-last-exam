@@ -17,6 +17,7 @@ RUNTIME_FILES = frozenset({
     "delivery-progress.ts",
     "delivery_contract.py",
     "harness.py",
+    "model_policy.py",
     "review-tools.ts",
     "serve.py",
     "shell-references.mjs",
@@ -24,6 +25,8 @@ RUNTIME_FILES = frozenset({
     "taskbridge.py",
     # IFC construction and independent geometry review.
     "branch_corridors.py",
+    "drawing-regions.ts",
+    "drawing_regions.py",
     "fitting_geometry.py",
     "generate_from_scenes.py",
     "geometry_audit.py",

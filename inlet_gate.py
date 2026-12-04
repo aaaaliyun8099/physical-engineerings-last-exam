@@ -34,6 +34,7 @@ def trusted_policy(folder):
 async def prepare(session,folder,source,env):
     """Hash only supported original files before the model receives the task."""
     import taskbridge
+    import drawing_regions
     required=drawing_entry_required(session.instruction)
     if required:(folder/REQUIRED).write_text("1")
     manifest=folder/MANIFEST
@@ -50,13 +51,18 @@ async def prepare(session,folder,source,env):
                 data=val["manifest"]
     except (OSError,TimeoutError,ValueError,KeyError,taskbridge.TaskError):pass
     manifest.write_text(json.dumps(data),encoding="utf-8")
+    await drawing_regions.prepare(session, folder, data, env)
+    drawing_note = (" Use inspect_drawing_regions for the first sheet overviews and for batches of up to four "
+                    "detail boxes. Its sheet list gives native pixel dimensions; each returned image identifies "
+                    "the original coordinates. Batch related dimensions, notes and symbols in one call."
+                    if env.get("PLE_DRAWING_REGIONS_INDEX") else "")
     env.update(PLE_INLET_MANIFEST_FILE=str(manifest),PLE_INLET_LOCK_FILE=str(folder/LOCK),
                PLE_INLET_REQUIRED="1" if required else "0")
     if required:
-        return (" Before choosing service entries, use declare_drawn_inlets with the original drawings or other "
+        return drawing_note + (" Before choosing service entries, use declare_drawn_inlets with the original drawings or other "
                 "specified source documents. Calibrate real drawing coordinates against controls, attach source "
                 "references and measured uncertainty, then freeze each required service entry. A route which "
                 "only meets its own assumed inlet has not been verified. If port checks fail, check physical "
                 "network contact at the frozen source location and diagnose actual wall/equipment overlaps.")
-    return " Freeze drawing-derived service inlets with declare_drawn_inlets whenever the project requires them."
+    return drawing_note + " Freeze drawing-derived service inlets with declare_drawn_inlets whenever the project requires them."
 

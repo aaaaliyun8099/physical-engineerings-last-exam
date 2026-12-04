@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {firstWriteCheckpoint} from "../delivery-progress.ts";
+import {mkdtemp, writeFile, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import path from "node:path";
+import {declaredPaths, firstWriteCheckpoint, truncationCheckpoint} from "../delivery-progress.ts";
 
 const file = (path) => ({path});
 const event = (toolName, input = {}, isError = false) => ({
@@ -55,4 +58,60 @@ test("MCP-only contracts skip file nudges; absent contracts and failed writes gi
   await fallback(event("write", file("out.py"), true));
   const [nudge] = await reads(fallback, 4);
   assert.match(nudge.content.at(-1).text, /only an application action/);
+});
+
+function lengthTurn(content = [], toolResults = []) {
+  return {type:"turn_end", message:{role:"assistant", stopReason:"length", content}, toolResults};
+}
+
+test("only an empty final GLM length stop with an existing declaration asks for a file", async () => {
+  const ctx={model:{id:"glm-5.4"},sessionManager:{getBranch:()=>[]}};
+  const hook=truncationCheckpoint("/task",async()=>["/task/output.py"],async()=>[null]);
+  assert.equal(await hook(lengthTurn(),{...ctx,model:{id:"deepseek-flash"}}),undefined);
+  const textTurn=lengthTurn([{type:"text",text:"Delivered."}]);
+  assert.equal((await hook(textTurn,ctx)).continue,true);
+  const withFile=truncationCheckpoint("/task",async()=>["/task/output.py"],async()=>["a".repeat(64)]);
+  assert.equal(await withFile(textTurn,ctx),undefined);
+  assert.equal(await hook(lengthTurn([],[{isError:false}]),ctx),undefined);
+  assert.equal(await truncationCheckpoint("/task",async()=>[])(lengthTurn(),ctx),undefined);
+  assert.equal(await hook({...lengthTurn(),message:{role:"assistant",stopReason:"stop",content:[]}},ctx),undefined);
+  const n=await hook(lengthTurn([{type:"toolCall",name:"write",arguments:{}}],[{isError:true}]),ctx);
+  assert.equal(n.continue,true);assert.match(n.entries[0].content,/"\/task\/output.py"/);
+});
+
+test("progress needs a successful tool and a new nonempty digest across session restarts", async () => {
+  const targets=async()=>["/task/keep.py","/task/new.py"];
+  const state=[];
+  const ctx={model:{id:"glm-5.4"},sessionManager:{getBranch:()=>state},abort(){this.stops++;},stops:0};
+  let hashes=["a".repeat(64),null];
+  const next=()=>truncationCheckpoint("/task",targets,async()=>hashes)(lengthTurn(),ctx);
+  let n=await next();state.push(...n.entries);assert.match(n.entries[0].content,/new.py/);
+  assert.equal(await next(),undefined);assert.equal(ctx.stops,1);
+  state.push({type:"message",message:{role:"toolResult",isError:false}});
+  assert.equal(await next(),undefined);assert.equal(ctx.stops,2);
+  hashes=[null,null];assert.equal(await next(),undefined);assert.equal(ctx.stops,3);
+  hashes=undefined;assert.equal(await next(),undefined);assert.equal(ctx.stops,4);
+  hashes=["a".repeat(64),"b".repeat(64)];
+  n=await next();assert.equal(n.continue,true);state.push(...n.entries);
+  state.push({type:"message",message:{role:"toolResult",isError:true}});
+  hashes=["c".repeat(64),"b".repeat(64)];
+  assert.equal(await next(),undefined);assert.equal(ctx.stops,5);
+});
+
+test("select project-local declared outputs first and use only literal brief outputs as fallback", async()=>{
+  const root=await mkdtemp(path.join(tmpdir(),"contract-"));
+  const contract=path.join(root,"contract.json");
+  const env={PLE_CONTRACT_FILE:contract,PLE_BRIEF_DELIVERABLE_PATHS:JSON.stringify(["deliverables/out.py","../external","/outside","a/../deliverables/out.py",".","bad\u0000path"])};
+  try {
+    for (const contents of [undefined,{files:[]},{files:[{path:"../../outside"}]}]) {
+      if(contents)await writeFile(contract,JSON.stringify(contents));
+      assert.deepEqual(await declaredPaths("/task",env),["/task/deliverables/out.py"]);
+    }
+    await writeFile(contract,JSON.stringify({files:[{path:"other.py"}]}));
+    assert.deepEqual(await declaredPaths("/task",env),["/task/other.py"]);
+    await writeFile(contract,JSON.stringify({files:[]}));
+    for(const value of [undefined,"not-json","[]"])assert.deepEqual(await declaredPaths("/task",{...env,PLE_BRIEF_DELIVERABLE_PATHS:value}),[]);
+    const many=Array.from({length:40},(_,i)=>`output/${i}.txt`);
+    assert.equal((await declaredPaths("/task",{PLE_BRIEF_DELIVERABLE_PATHS:JSON.stringify(many)})).length,32);
+  }finally{await rm(root,{recursive:true,force:true});}
 });

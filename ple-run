@@ -22,11 +22,14 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 
+# Resolve the published checkout even when this entry point is a home-directory symlink.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from model_policy import RELAY_OUTPUT_TOKENS, thinking_level
+
 TASKS = {"hall": "data-hall-mep-routing", "electrical": "mv-conveyance-study"}
 DATA_REV = "9ca4de831267dd81750f958c6c6c58df6407104b"
 OPS = Path("/mnt/e/WSL/ple-runs/deepseek-round-01")
 RECOVERY = Path("/mnt/d/workspace/ple-recovery")
-OUTPUT_LIMIT = 32768
 KIT_BUILD = """
 import json, pathlib, runpy, sys
 from kit import spec
@@ -296,7 +299,7 @@ def proxy_argv(provider, published, state, bridge):
         "--settings-file",
         str(provider.settings()),
         "--max-output-tokens",
-        str(OUTPUT_LIMIT),
+        str(RELAY_OUTPUT_TOKENS),
     ]
     if provider == ZHIPU and os.environ.get("PLE_ZHIPU_HTTPS_PROXY"):
         route = os.environ["PLE_ZHIPU_HTTPS_PROXY"]
@@ -693,6 +696,55 @@ def verify_result(official, phase, mode, attestation):
     }
 
 
+def print_stage_progress(task, elapsed, label, usage, official, backup):
+    try:
+        bill = usage(label)
+        if "confirmed" in bill:
+            confirmed, unconfirmed = bill["confirmed"], bill["unconfirmed"]
+        else:
+            confirmed, unconfirmed = bill["settled"], bill["unsettled"]
+        tokens = bill["prompt_tokens"] + bill["completion_tokens"]
+        counters = f"{confirmed} confirmed / {unconfirmed} unconfirmed requests, {tokens:,} confirmed tokens"
+    except Exception as exc:
+        counters = f"usage unavailable ({type(exc).__name__})"
+    try:
+        metadata = read_json(backup / "checkpoint.json")
+        digest = metadata["sha256"]
+        if (
+            metadata.get("task_id") != task
+            or metadata.get("official_dir") != str(official.resolve())
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or metadata["bytes"] <= 0
+        ):
+            raise ValueError("unexpected checkpoint identity")
+        checkpoint = f"saved ({metadata['bytes']:,} bytes, sha256 {digest[:12]})"
+    except FileNotFoundError:
+        checkpoint = "none yet"
+    except Exception as exc:
+        checkpoint = f"unavailable ({type(exc).__name__})"
+    print(
+        f"{now()}  {task}  {elapsed / 60:.0f} min; {counters}; deliverable checkpoint: {checkpoint}",
+        flush=True,
+    )
+
+
+def wait_for_stage(proc, capture, progress):
+    started = time.monotonic()
+    next_report = started + 300
+    while True:
+        try:
+            return proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            capture()
+            current = time.monotonic()
+            if current >= next_report:
+                try:
+                    progress(current - started)
+                except OSError:
+                    pass  # A detached or closed progress stream does not invalidate the trial.
+                next_report = current + 300
+
+
 def stage(
     mode,
     session,
@@ -739,6 +791,8 @@ def stage(
         "start_unix": time.time(),
         "args": args,
         "source": attestation,
+        "request_output_limit": RELAY_OUTPUT_TOKENS,
+        "pi_thinking_level": thinking_level("model", provider.model),
         "provider": provider.name,
         "model_api": provider.declaration,
         "official": locations(official),
@@ -796,12 +850,13 @@ def stage(
             try:
                 launch.update(pid=proc.pid)
                 record(phase / "launch.json", launch)
-                while True:
-                    try:
-                        rc = proc.wait(timeout=60)
-                        break
-                    except subprocess.TimeoutExpired:
-                        capture()
+                rc = wait_for_stage(
+                    proc,
+                    capture,
+                    lambda elapsed: print_stage_progress(
+                        task, elapsed, label, usage, official, backup
+                    ),
+                )
                 rec["exit_code"] = rc
             finally:
                 stop_process(proc)

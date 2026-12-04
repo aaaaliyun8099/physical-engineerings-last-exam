@@ -21,6 +21,8 @@
 
 ### 手动切换模型
 
+**运行进度与输出预算。** GLM 的常规作答和交付修复使用 `high` 推理强度。上下文窗口为 512,000 token；每次回答的输出预算为 32,768 token，Pi 和宿主代理采用同一数值。发生截断且声明文件缺失时，智能体会收到一次小步落盘提示；截断产生的不完整工具参数不会被执行。长跑期间终端定期报告本地用量和备份状态，正式成绩在官方评分结束后显示。
+
 默认配置从 Windows 的 `C:\Users\aaaal\.claude\settings.json.zhipu` 读取凭据，实际模型固定为 `glm-5.4`。配置文件中 Claude Code 的默认选择只影响该客户端。智谱配额或模型权限不足时，本轮会报告原因。没有可核实的按次价格时，金额显示为未知。
 
 需要与历史 DeepSeek 方案对照时，可单独执行 `~/ple-run hall --provider deepseek`。账户来源、模型声明、构建标识和用量随该次结果一并记录。正式比赛使用比赛允许的 `google-cloud/<id>` 模型；本页的个人账户用于本地评测。[官方工具的模型说明](https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/models.md) · [智谱编程工具和服务端点](https://docs.bigmodel.cn/cn/coding-plan/tool/others)
@@ -57,7 +59,9 @@ ls -l "$project/output/solution.py"
 4. **在有体积的模型上验证服务覆盖。** 每一排都要在 2500 mm 服务范围内获得至少 80% 的纵向覆盖，冷冻水还要到达每台 CRAH。分别核对每个原生系统从入口到末端的连通分量、接头实体、相接端面和端口。弯头占用实际转弯空间，三通须有可接的三端。水平和竖向定位尺寸用于放线。直段材料计量止于真实端面，弯段按实际轴线计量。
 5. **写出独立生成器。** 将本轮读图得到的事实固化在脚本里，接受 `sys.argv[1]` 指定的 IFC 路径，省略参数时输出 `output/model.ifc`。原题限定 IfcOpenShell 0.8.4 和 NumPy，脚本须在 300 秒内无网络、无图纸回读地完成。输出后重新用 IfcOpenShell 打开文件并执行 EXPRESS 校验。
 
-已验证的机房候选注册了六个专用工具。`declare_drawn_inlets` 固定本轮原图证据支持的入口。`plan_ifc_networks` 规划线路，`construct_ifc_elbow` 构造实物弯头，`audit_ifc_routes` 复核模型。`generate_ifc_from_scenes` 接受智能体根据本轮图纸写出的背景与布线场景，生成并核验自包含脚本。若两次模型只在新建 IFC GUID 上不同，可用 `stabilize_ifc_generator_ids` 复核该原因并验证修正。图纸数据仍须从当前任务取得。[工具注册与真实 Pi 回环验证](../../../WSL/ple-runs/deepseek-round-01/geometry-analysis/automatic-source-tiers/candidate-attestation.json)
+`inspect_drawing_regions` 的工具说明直接列出可用原图与尺寸。智能体可用一次调用读取最多四个局部，每幅返回图均带原图像素范围、尺寸和来源哈希，适合一起核对平面、剖面和设备表。
+
+`declare_drawn_inlets` 固定本轮原图证据支持的入口。`plan_ifc_networks` 规划线路，`construct_ifc_elbow` 构造实物弯头，`audit_ifc_routes` 复核模型。`generate_ifc_from_scenes` 接受智能体根据本轮图纸写出的背景与布线场景，生成并核验自包含脚本。若两次模型只在新建 IFC GUID 上不同，可用 `stabilize_ifc_generator_ids` 复核该原因并验证修正。图纸数据仍须从当前任务取得。[工具注册与真实 Pi 回环验证](../../../WSL/ple-runs/deepseek-round-01/geometry-analysis/automatic-source-tiers/candidate-attestation.json)
 
 ## 手工复核本轮成绩与工件
 

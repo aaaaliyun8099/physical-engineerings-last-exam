@@ -21,6 +21,8 @@
 
 ### 手动切换模型
 
+**运行进度与输出预算。** GLM 的常规作答和交付修复使用 `high` 推理强度。上下文窗口为 512,000 token；每次回答的输出预算为 32,768 token，Pi 和宿主代理采用同一数值。发生截断且声明文件缺失时，智能体会收到一次小步落盘提示；截断产生的不完整工具参数不会被执行。长跑期间终端定期报告本地用量和备份状态，正式成绩在官方评分结束后显示。
+
 默认配置从 Windows 的 `C:\Users\aaaal\.claude\settings.json.zhipu` 读取凭据，实际模型固定为 `glm-5.4`。配置文件中 Claude Code 的默认选择只影响该客户端。智谱配额或模型权限不足时，本轮会报告原因。没有可核实的按次价格时，金额显示为未知。
 
 需要与历史 DeepSeek 方案对照时，可单独执行 `~/ple-run electrical --provider deepseek`。账户来源、模型声明、构建标识和用量随该次结果一并记录。正式比赛使用比赛允许的 `google-cloud/<id>` 模型；本页的个人账户用于本地评测。[官方工具的模型说明](https://github.com/google-research/ple/blob/5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2/docs/models.md) · [智谱编程工具和服务端点](https://docs.bigmodel.cn/cn/coding-plan/tool/others)

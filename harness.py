@@ -51,12 +51,11 @@ from delivery_contract import brief_workdir, from_brief, merge_files
 from routing_review import GUIDANCE, attach_rules, routing_rules
 import scene_recovery
 import inlet_gate
+from model_policy import RELAY_OUTPUT_TOKENS, thinking_level
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
-# pi's --thinking level: off, minimal, low, medium, high, xhigh or max
-THINKING = "max"
 # stop pi this long before the deadline (less on short tasks) so its answer
 # arrives
 STOP_BEFORE_SEC = 90
@@ -72,15 +71,15 @@ COMPAT = {
 # A model pi's catalog does not know gets these limits; tune them for yours.
 UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
 RELAY_MODELS = {
-    "deepseek-flash": {**UNKNOWN_MODEL, "input": ["text", "image"], "maxTokens": 32768},
+    "deepseek-flash": {**UNKNOWN_MODEL, "input": ["text", "image"], "maxTokens": RELAY_OUTPUT_TOKENS},
     "glm-5.4": {
         "input": ["text", "image"],
         "reasoning": True,
-        # The harness uses a 512K window. Z.ai documents up to 1M context and
-        # 128K output for this model (https://docs.z.ai/guides/llm/glm-5.4).
+        # Local planning window and per-request budget. The service offers
+        # up to 1M context and 128K output (https://docs.z.ai/guides/llm/glm-5.4).
         "contextWindow": 512000,
-        "maxTokens": 128000,
-        "thinkingLevelMap": {"max": "max"},
+        "maxTokens": RELAY_OUTPUT_TOKENS,
+        "thinkingLevelMap": {"high": "high", "max": "max"},
         "compat": {
             "thinkingFormat": "zai",
             "zaiToolStream": True,
@@ -416,6 +415,18 @@ async def review_outputs(
     session.final_message = f"Reopened and checked the declared files: {paths}."
 
 
+def set_recovery_context(env, provider_name, model, explicit, workdir):
+  """Expose only this GLM task's explicit output paths to the progress extension."""
+  env.pop("PLE_BRIEF_DELIVERABLE_PATHS", None)
+  if (provider_name, model) != ("model", "glm-5.4"):
+    env.pop("PLE_GLM_RECOVERY", None)
+    return
+  env["PLE_GLM_RECOVERY"] = "1"
+  paths = [item["path"] for item in merge_files(explicit, [], workdir)]
+  if paths:
+    env["PLE_BRIEF_DELIVERABLE_PATHS"] = json.dumps(paths)
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Pi on a single task and returns the final response.
 
@@ -483,6 +494,7 @@ async def solve(session: taskbridge.Session) -> str:
           await session.log("study calculations remain available through Pi tools")
       contract_path = agent_dir / "deliverables.json"
       explicit = from_brief(session.instruction) if review else []
+      set_recovery_context(env, name, model, explicit, session.workdir)
       geometry_defaults = routing_rules(session.instruction) if review else None
       scene_guidance = ""
       if geometry_defaults is not None:
@@ -517,7 +529,7 @@ async def solve(session: taskbridge.Session) -> str:
           "--model",
           model,
           "--thinking",
-          THINKING,
+          thinking_level(name, model),
       ]
 
       async def invoke(prompt: str, *, first: bool) -> str:

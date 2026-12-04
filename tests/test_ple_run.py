@@ -196,6 +196,69 @@ class ResultTests(unittest.TestCase):
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_five_minute_progress_keeps_one_minute_checkpoint_polling(self):
+        proc = mock.Mock()
+        proc.wait.side_effect = [subprocess.TimeoutExpired("fixture", 60)] * 10 + [0]
+        progress, capture = mock.Mock(), mock.Mock()
+        with mock.patch.object(app.time, "monotonic", side_effect=range(0, 601, 60)):
+            self.assertEqual(app.wait_for_stage(proc, capture, progress), 0)
+        self.assertEqual(capture.call_count, 10)
+        self.assertEqual(progress.call_args_list, [mock.call(300), mock.call(600)])
+
+    def test_progress_reads_only_local_phase_receipts_and_survives_unavailable_sources(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            official = root / "official"
+            backup = root / "backup"
+            task = app.TASKS["hall"]
+            json_file(
+                backup / "checkpoint.json",
+                {
+                    "sha256": "a" * 64,
+                    "task_id": task,
+                    "bytes": 93,
+                    "official_dir": str(official.resolve()),
+                },
+            )
+            with mock.patch("builtins.print") as printer:
+                for accepted in (
+                    {"confirmed": 2, "unconfirmed": 1},
+                    {"settled": 2, "unsettled": 1},
+                ):
+                    usage = mock.Mock(
+                        return_value={
+                            **accepted,
+                            "prompt_tokens": 100,
+                            "completion_tokens": 40,
+                        }
+                    )
+                    app.print_stage_progress(
+                        task, 300, "fixture", usage, official, backup
+                    )
+                    usage.assert_called_once_with("fixture")
+                    text = printer.call_args.args[0]
+                    for expected in (
+                        task,
+                        "5 min",
+                        "2 confirmed / 1 unconfirmed",
+                        "140 confirmed tokens",
+                        "saved (93 bytes",
+                    ):
+                        self.assertIn(expected, text)
+                (backup / "checkpoint.json").write_text("partial")
+                app.print_stage_progress(
+                    task,
+                    600,
+                    "fixture",
+                    mock.Mock(side_effect=OSError),
+                    official,
+                    backup,
+                )
+                self.assertIn("usage unavailable", printer.call_args.args[0])
+                self.assertIn("checkpoint: unavailable", printer.call_args.args[0])
+
     def test_existing_compatible_relay_is_never_started_or_stopped(self):
         with (
             mock.patch.object(app, "output", return_value="172.17.0.1"),

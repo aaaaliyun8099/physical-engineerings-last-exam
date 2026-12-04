@@ -5,6 +5,7 @@ import http from "node:http";
 import {deflateSync} from "node:zlib";
 import path from "node:path";
 import {Type} from "typebox";
+import {registerDrawingRegions} from "./drawing-regions.ts";
 
 const number = Type.Number();
 const positive = Type.Number({minimum: 0});
@@ -93,6 +94,7 @@ async function runIfcAuthorTool(args: Record<string, unknown>){
 }
 
 export default function registerAudit(pi: ExtensionAPI) {
+  registerDrawingRegions(pi);
   if (process.env.PLE_SCENE_DRIVER && process.env.PLE_SCENE_STATE) {
     pi.registerTool({
       name:"stabilize_ifc_generator_ids",label:"Verify and stabilize fresh IFC GlobalIds",
