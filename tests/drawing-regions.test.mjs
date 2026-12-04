@@ -41,6 +41,9 @@ test("one registered tool returns labelled crops from two pages with native pixe
     process.env.PLE_DRAWING_REGIONS_INDEX=await fixture(temp);
     const tools=new Map(); register({registerTool:t=>tools.set(t.name,t)});
     const tool=tools.get("inspect_drawing_regions");assert.ok(tool);
+    assert.deepEqual(tool.parameters.properties.regions.items.properties.box, {
+      type:"array", items:{type:"integer",minimum:0,maximum:16384}, minItems:4, maxItems:4,
+    });
     assert.match(tool.description,/input\/A.png 32×24/);
     const out=await tool.execute("id",{regions:sample,max_side:64});
     assert.deepEqual(out.content.map(p=>p.type),["text","image","text","image","text","image"]);

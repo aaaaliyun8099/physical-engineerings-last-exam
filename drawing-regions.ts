@@ -48,7 +48,7 @@ export function registerDrawingRegions(pi: ExtensionAPI) {
     parameters: Type.Object({
       regions: Type.Array(Type.Object({
         file: Type.String({minLength:1,maxLength:512,description:"Exact relative name in the sheet list."}),
-        box: Type.Optional(Type.Tuple([coordinate,coordinate,coordinate,coordinate])),
+        box: Type.Optional(Type.Array(coordinate,{minItems:4,maxItems:4})),
         label: Type.Optional(Type.String({minLength:1,maxLength:80})),
       }), {minItems:1,maxItems:4}),
       max_side: Type.Optional(Type.Integer({minimum:64,maximum:1400,description:"Maximum returned image side in pixels. Default 1200; source pixels are never enlarged."})),
